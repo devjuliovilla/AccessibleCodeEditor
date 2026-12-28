@@ -99,3 +99,27 @@ En la prueba automática, la ventana vacía ocupa 16,7 MiB de working set y 2,4 
 ## Cierres en pruebas simultáneas
 
 Al crear controles RichEdit desde varios hilos a la vez, el proceso de pruebas falló con acceso inválido a memoria en 8 de 118 ejecuciones. De una en una, no falló en 84. No se identificó la causa exacta. El editor crea un solo control en un solo hilo y no se ha visto el fallo en él. Las pruebas ahora van por turnos. Hay que tenerlo en cuenta en el MVP: todos los controles deben crearse en el hilo de interfaz.
+
+---
+
+# Decisiones del MVP
+
+## Búsqueda y diálogos
+
+La búsqueda es literal, se hace sobre el texto UTF-16 del control y las posiciones coinciden sin conversiones. No distingue mayúsculas salvo que se pida.
+
+Los diálogos usan plantillas nativas de Windows creadas en memoria. Así Tab, Intro, Escape, las letras de acceso y los nombres accesibles los resuelve el sistema.
+
+Al encontrar un resultado con Ctrl+F, el diálogo se cierra y el foco vuelve al texto. El aviso incluye el número de resultado, la línea y su contenido. El diálogo de reemplazar permanece abierto.
+
+## Órdenes de línea
+
+Mover, duplicar, eliminar, comentar y cambiar la sangría se calculan aparte y se aplican como una sola sustitución. Un solo Ctrl+Z las deshace. La sangría imita la que ya usa el documento.
+
+## Varias ventanas
+
+Cada ventana es un proceso aparte. Si una falla, las demás conservan su trabajo. Si dos ventanas abren el mismo archivo, la segunda en guardar recibe el aviso de que otro programa lo cambió.
+
+## Coste de la búsqueda y las órdenes de línea
+
+Medido el 28 de diciembre de 2026 con el mismo método que la POC. El ejecutable pasó de 2 611 712 a 2 727 424 bytes, unos 113 KiB más. La ventana vacía sigue en 16,8 MiB de working set y 2,4 MiB privados.

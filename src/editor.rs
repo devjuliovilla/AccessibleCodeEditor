@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_UNICODETEXT, RevokeDragDrop};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{
-    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_SETREADONLY, EM_UNDO,
+    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_SCROLLCARET, EM_SETREADONLY, EM_UNDO,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
@@ -25,8 +25,10 @@ use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, IUnknown, Interface, Result, w};
 
+use crate::app::command;
 use crate::document::{CR, normalize};
 use crate::highlight::Span;
+use crate::lines::Edit;
 
 const EM_SETEDITSTYLEEX: u32 = WM_USER + 275;
 const UTF16_CODEPAGE: u32 = 1200;
@@ -217,6 +219,24 @@ impl Editor {
             cpMax: selection.end as i32,
         };
         self.send(EM_EXSETSEL, 0, &raw const range as isize);
+    }
+
+    /// Selecciona y desplaza la vista hasta el cursor.
+    pub fn show(&self, selection: Selection) {
+        self.select(selection);
+        self.send(EM_SCROLLCARET, 0, 0);
+    }
+
+    /// Aplica una sustitución como una sola acción de deshacer.
+    pub fn apply(&self, edit: &Edit) -> Result<()> {
+        // SAFETY: objetos COM del hilo de interfaz.
+        unsafe {
+            self.document
+                .Range(edit.start as i32, edit.end as i32)?
+                .SetText(&BSTR::from_wide(&edit.text))?;
+        }
+        self.show(edit.selection);
+        Ok(())
     }
 
     // Las líneas se cuentan como párrafos: el control parte en varias filas las
@@ -542,6 +562,34 @@ fn smart_home(hwnd: HWND, extend: bool) -> bool {
     jump().unwrap_or(false)
 }
 
+/// Mayús+Tab reduce la sangría y Tab la aumenta si hay varias líneas
+/// seleccionadas. En otro caso el control inserta un tabulador.
+fn tab(hwnd: HWND) -> bool {
+    let id = if is_down(VK_SHIFT) {
+        command::OUTDENT
+    } else if selects_a_break(hwnd) {
+        command::INDENT
+    } else {
+        return false;
+    };
+    // La parte alta en 1 indica que la orden viene del teclado, no de un menú.
+    let wparam = WPARAM(usize::from(id) | 1 << 16);
+    // SAFETY: la ventana principal atiende la orden en este mismo hilo.
+    unsafe {
+        if let Ok(parent) = GetParent(hwnd) {
+            SendMessageW(parent, WM_COMMAND, Some(wparam), None);
+        }
+    }
+    true
+}
+
+fn selects_a_break(hwnd: HWND) -> bool {
+    text_document(hwnd)
+        // SAFETY: objetos COM del hilo de interfaz.
+        .and_then(|document| unsafe { document.GetSelection()?.GetText() })
+        .is_ok_and(|text| text.contains(&CR))
+}
+
 fn is_down(key: VIRTUAL_KEY) -> bool {
     // SAFETY: consulta sin efectos.
     unsafe { GetKeyState(i32::from(key.0)) < 0 }
@@ -600,7 +648,8 @@ unsafe extern "system" fn plain_text_keys(
         }
         WM_CHAR => match wparam.0 as u32 {
             // Intro ya se atendió en WM_KEYDOWN.
-            0x08 | 0x09 => false,
+            0x08 => false,
+            0x09 => tab(hwnd),
             code => code < 0x20 || code == 0x7F,
         },
         // Alt+X convertiría un código hexadecimal en carácter.

@@ -485,3 +485,72 @@ fn measure_painting() {
         );
     }
 }
+
+#[test]
+fn line_commands_match_the_control_and_undo_at_once() {
+    use accessible_code_editor::lines::{self, Edit};
+    type Command = fn(&[u16], Selection) -> Option<Edit>;
+    let commands: [(&str, Command); 7] = [
+        ("subir", lines::move_up),
+        ("bajar", lines::move_down),
+        ("duplicar", |t, s| Some(lines::duplicate(t, s))),
+        ("eliminar", lines::delete),
+        ("sangrar", lines::indent),
+        ("quitar sangría", lines::outdent),
+        ("comentar", |t, s| {
+            lines::toggle_comment(t, s, "//").map(|r| r.0)
+        }),
+    ];
+    for source in ["a\r  b😀\r\r\tc", "a\r", "\r\r", "{\\rtf1 x}\rñ\r"] {
+        let text = units(source);
+        let host = Host::with(source);
+        // Un par sustituto no se puede partir con el cursor.
+        let valid = |p: usize| text.get(p).is_none_or(|u| !(0xDC00..=0xDFFF).contains(u));
+        let places: Vec<usize> = (0..=text.len()).filter(|&p| valid(p)).collect();
+        for &start in &places {
+            for &end in places.iter().filter(|&&p| p >= start) {
+                let selection = Selection { start, end };
+                for (name, command) in commands {
+                    let Some(edit) = command(&text, selection) else {
+                        continue;
+                    };
+                    let case = format!("{name} en {source:?}, {selection:?}");
+                    let expected = [&text[..edit.start], &edit.text, &text[edit.end..]].concat();
+                    host.editor.apply(&edit).unwrap();
+                    assert_eq!(host.editor.text(), expected, "{case}");
+                    assert_eq!(host.editor.selection(), edit.selection, "{case}");
+                    if expected != text {
+                        assert!(host.editor.undo(), "{case}");
+                    }
+                    assert_eq!(host.editor.text(), text, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn replacing_everything_is_one_undo_step() {
+    use accessible_code_editor::lines::Edit;
+    use accessible_code_editor::search::{Query, find_all, replace_all};
+    let source = "uno dos\runo 😀 uno\rfin";
+    let host = Host::with(source);
+    let query = Query {
+        text: units("uno"),
+        ..Default::default()
+    };
+    let text = host.editor.text();
+    let (span, out) = replace_all(&text, &find_all(&text, &query), &units("{\\rtf1 ñ}")).unwrap();
+    host.editor
+        .apply(&Edit {
+            start: span.start,
+            end: span.end,
+            text: out,
+            selection: Selection { start: 0, end: 0 },
+        })
+        .unwrap();
+    assert_eq!(host.string(), source.replace("uno", "{\\rtf1 ñ}"));
+    assert!(host.editor.undo());
+    assert_eq!(host.string(), source);
+    assert!(!host.editor.can_undo());
+}

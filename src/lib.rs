@@ -5,5 +5,8 @@ pub mod app;
 pub mod dialogs;
 pub mod document;
 pub mod editor;
+pub mod form;
 pub mod highlight;
+pub mod lines;
+pub mod search;
 pub mod storage;

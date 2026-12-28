@@ -17,7 +17,10 @@ use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, SB_SETTEXTW,
     SBARS_SIZEGRIP, STATUSCLASSNAMEW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_F3, VK_F4, VK_F9,
+    VK_OEM_2, VK_UP,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -25,7 +28,10 @@ use crate::announce::Announcer;
 use crate::dialogs::{self, CANCEL};
 use crate::document::{self, DecodeError, Fingerprint, Format};
 use crate::editor::{Editor, Selection, client_size};
+use crate::form::{self, Field, Form};
 use crate::highlight::{Ack, Batch, Job, Worker};
+use crate::lines::{self, Edit};
+use crate::search::{self, GoToError, Query, Step};
 use crate::storage::{self, DiskState, Stamp};
 
 pub const CLASS_NAME: PCWSTR = w!("AccessibleCodeEditorWindow");
@@ -37,18 +43,45 @@ pub mod command {
     pub const SAVE_AS: u16 = 104;
     pub const CLOSE: u16 = 105;
     pub const EXIT: u16 = 106;
+    pub const NEW_WINDOW: u16 = 107;
     pub const UNDO: u16 = 201;
     pub const REDO: u16 = 202;
     pub const CUT: u16 = 203;
     pub const COPY: u16 = 204;
     pub const PASTE: u16 = 205;
     pub const SELECT_ALL: u16 = 206;
+    pub const FIND: u16 = 207;
+    pub const FIND_NEXT: u16 = 208;
+    pub const FIND_PREVIOUS: u16 = 209;
+    pub const REPLACE: u16 = 210;
+    pub const MOVE_UP: u16 = 211;
+    pub const MOVE_DOWN: u16 = 212;
+    pub const DUPLICATE: u16 = 213;
+    pub const DELETE_LINE: u16 = 214;
+    pub const COMMENT: u16 = 215;
+    pub const INDENT: u16 = 216;
+    pub const OUTDENT: u16 = 217;
     pub const COLOR: u16 = 301;
     pub const GO_START: u16 = 401;
     pub const GO_END: u16 = 402;
     pub const REPORT: u16 = 403;
+    pub const GO_TO_LINE: u16 = 404;
     pub const SHORTCUTS: u16 = 501;
     pub const ABOUT: u16 = 502;
+}
+
+/// Controles de los diálogos de búsqueda y de ir a la línea.
+pub mod field {
+    pub const FIND: u16 = 101;
+    pub const REPLACE: u16 = 102;
+    pub const MATCH_CASE: u16 = 103;
+    pub const WHOLE_WORD: u16 = 104;
+    pub const LINE: u16 = 105;
+    pub const NEXT: u16 = 111;
+    pub const PREVIOUS: u16 = 112;
+    pub const REPLACE_ONE: u16 = 113;
+    pub const REPLACE_ALL: u16 = 114;
+    pub const GO: u16 = 115;
 }
 
 const EDITOR_ID: u16 = 1;
@@ -69,11 +102,19 @@ const PAINT_SLICE: Duration = Duration::from_millis(6);
 pub const MAX_COLORED_UNITS: usize = 1024 * 1024;
 /// Hasta esta longitud la columna se calcula contando caracteres.
 const MAX_COLUMN_UNITS: usize = 20_000;
+/// Máximo de una línea que se lee en un aviso.
+const MAX_SPOKEN_LINE: usize = 200;
+/// Selección más larga que se propone como texto de búsqueda.
+const MAX_SUGGESTION: usize = 200;
 
-const SHORTCUTS: &str = "Ctrl+N: nuevo\nCtrl+O: abrir\nCtrl+S: guardar\n\
+const SHORTCUTS: &str = "Ctrl+N: nuevo\nCtrl+Mayús+N: nueva ventana\nCtrl+O: abrir\nCtrl+S: guardar\n\
 Ctrl+Mayús+S: guardar como\nCtrl+W o Ctrl+F4: cerrar documento\nAlt+F4: salir\n\
 Ctrl+Z y Ctrl+Y: deshacer y rehacer\nCtrl+X, Ctrl+C y Ctrl+V: cortar, copiar y pegar\n\
-Ctrl+A: seleccionar todo\nCtrl+Inicio y Ctrl+Fin: principio y final\n\
+Ctrl+A: seleccionar todo\n\
+Ctrl+F: buscar\nF3 y Mayús+F3: resultado siguiente y anterior\nCtrl+H: reemplazar\n\
+Ctrl+G: ir a la línea\nAlt+flecha arriba y Alt+flecha abajo: mover la línea\n\
+Alt+Mayús+flecha abajo: duplicar la línea\nCtrl+Mayús+K: eliminar la línea\n\
+Tab y Mayús+Tab con varias líneas: cambiar la sangría\nCtrl+Inicio y Ctrl+Fin: principio y final\n\
 F9: posición y estado del documento\nAlt o F10: menús";
 
 /// Archivo asociado al documento.
@@ -97,6 +138,10 @@ struct App {
     saved: Cell<Fingerprint>,
     modified: Cell<bool>,
     language: RefCell<String>,
+    query: RefCell<Query>,
+    replacement: RefCell<Vec<u16>>,
+    /// Hubo ediciones de varias líneas: al deshacerlas hay que repintar todo.
+    block_edits: Cell<bool>,
     worker: OnceCell<Worker>,
     color_enabled: Cell<bool>,
     /// Al entrar en alto contraste el color se apaga; se puede reactivar.
@@ -150,29 +195,47 @@ fn accelerators() -> Vec<ACCEL> {
         key: key as u16,
         cmd,
     };
+    let key = |flags, key: VIRTUAL_KEY, cmd| ACCEL {
+        fVirt: flags,
+        key: key.0,
+        cmd,
+    };
     vec![
         letter(ctrl, 'N', command::NEW),
+        letter(ctrl | FSHIFT, 'N', command::NEW_WINDOW),
         letter(ctrl, 'O', command::OPEN),
         letter(ctrl, 'S', command::SAVE),
         letter(ctrl | FSHIFT, 'S', command::SAVE_AS),
         letter(ctrl, 'W', command::CLOSE),
-        ACCEL {
-            fVirt: ctrl,
-            key: windows::Win32::UI::Input::KeyboardAndMouse::VK_F4.0,
-            cmd: command::CLOSE,
-        },
+        key(ctrl, VK_F4, command::CLOSE),
         letter(ctrl, 'Z', command::UNDO),
         letter(ctrl, 'Y', command::REDO),
         letter(ctrl, 'X', command::CUT),
         letter(ctrl, 'C', command::COPY),
         letter(ctrl, 'V', command::PASTE),
         letter(ctrl, 'A', command::SELECT_ALL),
-        ACCEL {
-            fVirt: FVIRTKEY,
-            key: windows::Win32::UI::Input::KeyboardAndMouse::VK_F9.0,
-            cmd: command::REPORT,
-        },
+        letter(ctrl, 'F', command::FIND),
+        letter(ctrl, 'H', command::REPLACE),
+        letter(ctrl, 'G', command::GO_TO_LINE),
+        letter(ctrl | FSHIFT, 'K', command::DELETE_LINE),
+        key(FVIRTKEY, VK_F3, command::FIND_NEXT),
+        key(FVIRTKEY | FSHIFT, VK_F3, command::FIND_PREVIOUS),
+        key(FVIRTKEY | FALT, VK_UP, command::MOVE_UP),
+        key(FVIRTKEY | FALT, VK_DOWN, command::MOVE_DOWN),
+        key(FVIRTKEY | FALT | FSHIFT, VK_DOWN, command::DUPLICATE),
+        key(ctrl, VK_OEM_2, command::COMMENT),
+        key(FVIRTKEY, VK_F9, command::REPORT),
     ]
+}
+
+/// Tecla que comparte sitio con la barra del teclado de Estados Unidos, la misma
+/// que usa VS Code. Su letra depende de la distribución.
+fn comment_shortcut() -> String {
+    // SAFETY: consulta sin efectos.
+    let code = unsafe { MapVirtualKeyW(VK_OEM_2.0.into(), MAPVK_VK_TO_CHAR) };
+    // El bit alto marca las teclas muertas.
+    let key = char::from_u32(code & 0x7FFF_FFFF).filter(|c| !c.is_control());
+    format!("Ctrl+{}", key.unwrap_or('/'))
 }
 
 type MenuItem = Option<(u16, &'static str)>;
@@ -180,6 +243,7 @@ type MenuItem = Option<(u16, &'static str)>;
 fn build_menu() -> Result<HMENU> {
     const FILE: &[MenuItem] = &[
         Some((command::NEW, "&Nuevo\tCtrl+N")),
+        Some((command::NEW_WINDOW, "Nueva &ventana\tCtrl+Mayús+N")),
         Some((command::OPEN, "&Abrir…\tCtrl+O")),
         Some((command::SAVE, "&Guardar\tCtrl+S")),
         Some((command::SAVE_AS, "Guardar &como…\tCtrl+Mayús+S")),
@@ -196,9 +260,26 @@ fn build_menu() -> Result<HMENU> {
         Some((command::PASTE, "&Pegar\tCtrl+V")),
         None,
         Some((command::SELECT_ALL, "&Seleccionar todo\tCtrl+A")),
+        None,
+        Some((command::FIND, "&Buscar…\tCtrl+F")),
+        Some((command::FIND_NEXT, "Resultado si&guiente\tF3")),
+        Some((command::FIND_PREVIOUS, "Resultado a&nterior\tMayús+F3")),
+        Some((command::REPLACE, "Reempla&zar…\tCtrl+H")),
+        None,
+        Some((command::MOVE_UP, "Mover línea &arriba\tAlt+Flecha arriba")),
+        Some((command::MOVE_DOWN, "Mover línea aba&jo\tAlt+Flecha abajo")),
+        Some((
+            command::DUPLICATE,
+            "Dup&licar línea\tAlt+Mayús+Flecha abajo",
+        )),
+        Some((command::DELETE_LINE, "El&iminar línea\tCtrl+Mayús+K")),
+        Some((command::COMMENT, "C&omentar o descomentar")),
+        Some((command::INDENT, "A&umentar sangría")),
+        Some((command::OUTDENT, "R&educir sangría\tMayús+Tab")),
     ];
     const VIEW: &[MenuItem] = &[Some((command::COLOR, "&Colorear sintaxis"))];
     const NAVIGATE: &[MenuItem] = &[
+        Some((command::GO_TO_LINE, "Ir a la &línea…\tCtrl+G")),
         Some((command::GO_START, "Ir al &principio\tCtrl+Inicio")),
         Some((command::GO_END, "Ir al &final\tCtrl+Fin")),
         None,
@@ -222,7 +303,11 @@ fn build_menu() -> Result<HMENU> {
             for item in items {
                 match item {
                     Some((id, text)) => {
-                        AppendMenuW(popup, MF_STRING, usize::from(*id), &HSTRING::from(*text))?;
+                        let mut text = (*text).to_owned();
+                        if *id == command::COMMENT {
+                            text = format!("{text}\t{}", comment_shortcut());
+                        }
+                        AppendMenuW(popup, MF_STRING, usize::from(*id), &HSTRING::from(text))?;
                     }
                     None => AppendMenuW(popup, MF_SEPARATOR, 0, None)?,
                 }
@@ -324,6 +409,9 @@ impl App {
                 saved: Cell::new(Fingerprint::of(&[])),
                 modified: Cell::new(false),
                 language: RefCell::new("Texto plano".into()),
+                query: RefCell::default(),
+                replacement: RefCell::default(),
+                block_edits: Cell::new(false),
                 worker: OnceCell::new(),
                 color_enabled: Cell::new(!is_high_contrast()),
                 high_contrast: Cell::new(is_high_contrast()),
@@ -367,11 +455,16 @@ impl App {
 
     fn announce(&self, text: &str) {
         if self.from_menu.get() {
-            *self.pending_announcement.borrow_mut() = text.into();
-            self.set_timer(TIMER_ANNOUNCE, AFTER_MENU_MS);
+            self.announce_later(text);
         } else {
             self.announcer.say(text);
         }
+    }
+
+    /// Para cuando el foco acaba de volver al editor y el lector va a leerlo.
+    fn announce_later(&self, text: &str) {
+        *self.pending_announcement.borrow_mut() = text.into();
+        self.set_timer(TIMER_ANNOUNCE, AFTER_MENU_MS);
     }
 
     // ----- Estado visible -----
@@ -516,6 +609,7 @@ impl App {
         self.editor.set_read_only(false);
         let loaded = self.editor.load(text).is_ok();
         self.color_reset.set(true);
+        self.block_edits.set(false);
         self.editor
             .set_read_only(file.as_ref().is_some_and(|f| f.read_only));
         self.format.set(format);
@@ -765,6 +859,363 @@ impl App {
         true
     }
 
+    // ----- Buscar y reemplazar -----
+
+    /// Texto que se propone al buscar: la selección, si cabe en una línea, o lo
+    /// último que se buscó.
+    fn suggested_search(&self) -> String {
+        let Selection { start, end } = self.editor.selection();
+        let selected = if (1..=MAX_SUGGESTION).contains(&(end - start)) {
+            self.editor.text_range(start, end)
+        } else {
+            Vec::new()
+        };
+        if selected.is_empty() || selected.contains(&document::CR) {
+            String::from_utf16_lossy(&self.query.borrow().text)
+        } else {
+            String::from_utf16_lossy(&selected)
+        }
+    }
+
+    fn show_search(&self, replacing: bool) {
+        let suggestion = self.suggested_search();
+        let replacement = String::from_utf16_lossy(&self.replacement.borrow());
+        let (match_case, whole_word) = {
+            let query = self.query.borrow();
+            (query.match_case, query.whole_word)
+        };
+        let mut fields = vec![Field::Text("&Buscar:", field::FIND, &suggestion)];
+        let mut buttons = vec![
+            (field::NEXT, "Buscar &siguiente"),
+            (field::PREVIOUS, "Buscar &anterior"),
+        ];
+        if replacing {
+            fields.push(Field::Text(
+                "Reemplazar p&or:",
+                field::REPLACE,
+                &replacement,
+            ));
+            buttons.push((field::REPLACE_ONE, "&Reemplazar"));
+            buttons.push((field::REPLACE_ALL, "Reemplazar &todo"));
+        }
+        fields.push(Field::Check(
+            "Coincidir &mayúsculas",
+            field::MATCH_CASE,
+            match_case,
+        ));
+        fields.push(Field::Check(
+            "Solo &palabras completas",
+            field::WHOLE_WORD,
+            whole_word,
+        ));
+        let title = if replacing { "Reemplazar" } else { "Buscar" };
+        let on_button = |form: &Form, button| {
+            let query = Query {
+                text: form.text(field::FIND),
+                match_case: form.is_checked(field::MATCH_CASE),
+                whole_word: form.is_checked(field::WHOLE_WORD),
+            };
+            if query.text.is_empty() {
+                form.say("Escribe el texto que quieres buscar.");
+                return false;
+            }
+            *self.query.borrow_mut() = query;
+            if replacing {
+                *self.replacement.borrow_mut() = form.text(field::REPLACE);
+            }
+            match button {
+                field::REPLACE_ONE => {
+                    let text = self.replace_one();
+                    form.say(&text);
+                    false
+                }
+                field::REPLACE_ALL => self.replace_all(form),
+                _ => match self.find(button == field::NEXT) {
+                    // Al buscar se vuelve al texto; al reemplazar se sigue aquí.
+                    Some(text) if !replacing => {
+                        self.announce_later(&text);
+                        true
+                    }
+                    Some(text) => {
+                        form.say(&text);
+                        false
+                    }
+                    None => {
+                        form.say("Sin resultados.");
+                        false
+                    }
+                },
+            }
+        };
+        self.show_form(title, &fields, &buttons, &on_button);
+    }
+
+    fn show_form(
+        &self,
+        title: &str,
+        fields: &[Field],
+        buttons: &[(u16, &str)],
+        on_button: &dyn Fn(&Form, u16) -> bool,
+    ) {
+        let shown = self.modal(|| form::show(self.hwnd, title, fields, buttons, on_button));
+        if let Err(e) = shown {
+            self.error("No se pudo mostrar el diálogo.", &e.message());
+        }
+    }
+
+    /// Selecciona la aparición siguiente o anterior y la describe.
+    fn find(&self, forward: bool) -> Option<String> {
+        let text = self.editor.text();
+        let all = search::find_all(&text, &self.query.borrow());
+        let Selection { start, end } = self.editor.selection();
+        let Step {
+            found,
+            number,
+            total,
+            wrapped,
+        } = search::step(&all, start, end, forward)?;
+        self.editor.show(Selection {
+            start: found.start,
+            end: found.end,
+        });
+        let turn = match (wrapped, forward) {
+            (false, _) => "",
+            (true, true) => "Desde el principio. ",
+            (true, false) => "Desde el final. ",
+        };
+        Some(format!(
+            "{turn}{number} de {total}, {}",
+            self.describe_line(found.start)
+        ))
+    }
+
+    fn find_again(&self, forward: bool) {
+        if self.query.borrow().text.is_empty() {
+            self.show_search(false);
+        } else {
+            let text = self.find(forward);
+            self.announce(text.as_deref().unwrap_or("Sin resultados"));
+        }
+    }
+
+    /// Número y contenido de una línea, para anunciarla.
+    fn describe_line(&self, position: usize) -> String {
+        let start = self.editor.line_start(position);
+        let end = (start + MAX_SPOKEN_LINE).min(self.editor.len());
+        let mut content = self.editor.text_range(start, end);
+        let stop = content.iter().position(|&u| u == document::CR);
+        content.truncate(stop.unwrap_or(content.len()));
+        let content = String::from_utf16_lossy(&content);
+        let content = match content.trim() {
+            "" => "en blanco",
+            text => text,
+        };
+        format!("línea {}: {content}", self.editor.line_of(position) + 1)
+    }
+
+    /// Reemplaza la selección si es un resultado y pasa al siguiente.
+    fn replace_one(&self) -> String {
+        let Selection { start, end } = self.editor.selection();
+        let is_match = search::find_all(&self.editor.text(), &self.query.borrow())
+            .iter()
+            .any(|m| (m.start, m.end) == (start, end));
+        if !is_match {
+            return self.find(true).unwrap_or_else(|| "Sin resultados.".into());
+        }
+        let text = self.replacement.borrow().clone();
+        let caret = start + text.len();
+        let edit = Edit {
+            start,
+            end,
+            text,
+            selection: Selection {
+                start: caret,
+                end: caret,
+            },
+        };
+        if let Err(reason) = self.edit(&edit) {
+            return reason;
+        }
+        match self.find(true) {
+            Some(next) => format!("Reemplazado. {next}"),
+            None => "Reemplazado. No quedan más.".into(),
+        }
+    }
+
+    /// Devuelve si el diálogo debe cerrarse.
+    fn replace_all(&self, form: &Form) -> bool {
+        const REPLACE: i32 = 1001;
+        let text = self.editor.text();
+        let all = search::find_all(&text, &self.query.borrow());
+        let with = self.replacement.borrow().clone();
+        let Some((span, replaced)) = search::replace_all(&text, &all, &with) else {
+            form.say("Sin resultados.");
+            return false;
+        };
+        let answer = dialogs::ask(
+            Some(form.hwnd()),
+            &format!("¿Reemplazar {}?", plural(all.len(), "resultado")),
+            &format!(
+                "Buscar: {}\nReemplazar por: {}\nDespués puedes deshacerlo con Ctrl+Z.",
+                String::from_utf16_lossy(&self.query.borrow().text),
+                match String::from_utf16_lossy(&with).as_str() {
+                    "" => "nada, se borrará",
+                    text => text,
+                },
+            ),
+            &[(REPLACE, "&Reemplazar todo"), (CANCEL, "&Cancelar")],
+        );
+        if answer != REPLACE {
+            return false;
+        }
+        let edit = Edit {
+            start: span.start,
+            end: span.end,
+            text: replaced,
+            selection: Selection {
+                start: span.start,
+                end: span.start,
+            },
+        };
+        match self.edit(&edit) {
+            Ok(()) => {
+                self.announce_later(&plural(all.len(), "reemplazo"));
+                true
+            }
+            Err(reason) => {
+                form.say(&reason);
+                false
+            }
+        }
+    }
+
+    fn show_go_to_line(&self) {
+        let count = self.editor.line_count();
+        let current = self.editor.line_of(self.editor.selection().end) + 1;
+        let on_button = |form: &Form, _| {
+            let input = String::from_utf16_lossy(&form.text(field::LINE));
+            match search::go_to(&self.editor.text(), &input) {
+                Ok(position) => {
+                    self.editor.show(Selection {
+                        start: position,
+                        end: position,
+                    });
+                    let line = self.describe_line(position);
+                    self.announce_later(&line);
+                    true
+                }
+                Err(GoToError::NotANumber) => {
+                    form.say("Escribe un número de línea, o línea y columna como 12:5.");
+                    false
+                }
+                Err(GoToError::OutOfRange) => {
+                    form.say(&format!("La línea debe estar entre 1 y {count}."));
+                    false
+                }
+            }
+        };
+        self.show_form(
+            "Ir a la línea",
+            &[Field::Text(
+                &format!("&Línea, de 1 a {count}:"),
+                field::LINE,
+                &current.to_string(),
+            )],
+            &[(field::GO, "&Ir")],
+            &on_button,
+        );
+    }
+
+    // ----- Líneas -----
+
+    /// Aplica una edición calculada. El error es el texto para la persona.
+    fn edit(&self, edit: &Edit) -> std::result::Result<(), String> {
+        if self.is_read_only() {
+            return Err("El archivo es de solo lectura".into());
+        }
+        // El texto sustituido pierde sus colores aunque la línea no cambie.
+        self.color_reset.set(true);
+        self.block_edits.set(true);
+        self.editor
+            .apply(edit)
+            .map_err(|e| format!("No se pudo cambiar el texto. {}", e.message()))
+    }
+
+    fn edit_lines(&self, id: u16) {
+        let text = self.editor.text();
+        let selection = self.editor.selection();
+        let count = lines::count(&text, selection);
+        let subject = if count == 1 {
+            "Línea".to_owned()
+        } else {
+            format!("{count} líneas")
+        };
+        let ending = if count == 1 { "" } else { "s" };
+        let mut commented = false;
+        let (edit, impossible) = match id {
+            command::MOVE_UP => (
+                lines::move_up(&text, selection),
+                "Ya está al principio del documento",
+            ),
+            command::MOVE_DOWN => (
+                lines::move_down(&text, selection),
+                "Ya está al final del documento",
+            ),
+            command::DUPLICATE => (Some(lines::duplicate(&text, selection)), ""),
+            command::DELETE_LINE => (lines::delete(&text, selection), "No hay nada que eliminar"),
+            command::INDENT => (
+                lines::indent(&text, selection),
+                "No hay texto al que dar sangría",
+            ),
+            command::OUTDENT => (
+                lines::outdent(&text, selection),
+                "No hay sangría que quitar",
+            ),
+            _ => {
+                let Some(token) = lines::comment_token(&self.display_name()) else {
+                    self.announce("Este tipo de archivo no tiene comentarios de línea");
+                    return;
+                };
+                let result = lines::toggle_comment(&text, selection, token);
+                commented = result.as_ref().is_some_and(|r| r.1);
+                (result.map(|r| r.0), "No hay texto que comentar")
+            }
+        };
+        let Some(edit) = edit else {
+            self.announce(impossible);
+            return;
+        };
+        if let Err(reason) = self.edit(&edit) {
+            self.announce(&reason);
+            return;
+        }
+        let place = self.editor.line_of(edit.selection.start) + 1;
+        let message = match id {
+            command::MOVE_UP | command::MOVE_DOWN => {
+                format!("{subject} movida{ending} a la línea {place}")
+            }
+            command::DUPLICATE => format!("{subject} duplicada{ending} en la línea {place}"),
+            command::DELETE_LINE => format!(
+                "{subject} eliminada{ending}. Ahora, {}",
+                self.describe_line(edit.selection.start)
+            ),
+            command::INDENT => "Sangría aumentada".into(),
+            command::OUTDENT => "Sangría reducida".into(),
+            _ if commented => format!("{subject} comentada{ending}"),
+            _ => format!("{subject} descomentada{ending}"),
+        };
+        self.announce(&message);
+    }
+
+    /// Cada ventana es un proceso aparte: si una falla, las demás siguen.
+    fn new_window(&self) {
+        let started =
+            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
+        if let Err(e) = started {
+            self.error("No se pudo abrir otra ventana.", &e.to_string());
+        }
+    }
+
     // ----- Coloreado -----
 
     fn request_highlight(&self) {
@@ -929,12 +1380,23 @@ impl App {
                 // SAFETY: ventana propia.
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
             }
-            command::UNDO => {
-                self.editor.undo();
+            command::UNDO | command::REDO => {
+                if self.block_edits.get() {
+                    self.color_reset.set(true);
+                }
+                if id == command::UNDO {
+                    self.editor.undo();
+                } else {
+                    self.editor.redo();
+                }
             }
-            command::REDO => {
-                self.editor.redo();
-            }
+            command::NEW_WINDOW => self.new_window(),
+            command::FIND => self.show_search(false),
+            command::REPLACE => self.show_search(true),
+            command::FIND_NEXT => self.find_again(true),
+            command::FIND_PREVIOUS => self.find_again(false),
+            command::GO_TO_LINE => self.show_go_to_line(),
+            command::MOVE_UP..=command::OUTDENT => self.edit_lines(id),
             command::CUT => self.editor.cut(),
             command::COPY => self.editor.copy(),
             command::PASTE => self.editor.paste(),
@@ -960,7 +1422,7 @@ impl App {
             command::SHORTCUTS => self.error("Atajos de teclado", SHORTCUTS),
             command::ABOUT => self.error(
                 concat!("AccessibleCodeEditor ", env!("CARGO_PKG_VERSION")),
-                "Prueba de concepto. Editor de código local para Windows.",
+                "Editor de código local para Windows. En desarrollo.",
             ),
             _ => {}
         }
@@ -980,6 +1442,10 @@ impl App {
         enable(command::CUT, writable && has_selection);
         enable(command::COPY, has_selection);
         enable(command::PASTE, writable);
+        enable(command::REPLACE, writable);
+        for id in command::MOVE_UP..=command::OUTDENT {
+            enable(id, writable);
+        }
         let check = if self.color_enabled.get() {
             MF_CHECKED
         } else {
@@ -1069,6 +1535,10 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+fn plural(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
 fn describe(path: &Path, error: &std::io::Error) -> String {
