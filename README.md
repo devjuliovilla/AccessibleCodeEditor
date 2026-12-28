@@ -16,6 +16,8 @@ Después de compilar, el programa queda en target/release/accessible-code-editor
 
 Ctrl+N crea un documento nuevo.
 
+Ctrl+Mayús+N abre otra ventana del editor. Puedes tener varias a la vez; cada una es un programa independiente.
+
 Ctrl+O abre un archivo.
 
 Ctrl+S guarda.
@@ -24,7 +26,7 @@ Ctrl+Mayús+S guarda con otro nombre.
 
 Ctrl+W o Ctrl+F4 cierran el documento.
 
-Alt+F4 sale del programa.
+Alt+F4 o Ctrl+Mayús+W salen del programa.
 
 ## Atajos de edición
 
@@ -34,11 +36,31 @@ Ctrl+X corta, Ctrl+C copia y Ctrl+V pega.
 
 Ctrl+A selecciona todo.
 
+Alt+flecha arriba y Alt+flecha abajo mueven la línea.
+
+Alt+Mayús+flecha abajo duplica la línea.
+
+Ctrl+Mayús+K elimina la línea.
+
+Con varias líneas seleccionadas, Tab aumenta la sangría y Mayús+Tab la reduce.
+
+El menú Edición tiene Comentar o descomentar y muestra el atajo que corresponde a tu teclado.
+
+## Atajos de búsqueda
+
+Ctrl+F busca. F3 va al resultado siguiente y Mayús+F3 al anterior.
+
+Ctrl+H reemplaza. Reemplazar todo pide confirmación y se deshace con un solo Ctrl+Z.
+
+Ctrl+G va a una línea. También acepta línea y columna, por ejemplo 12:5.
+
 ## Atajos de navegación
 
 Inicio va a la primera letra escrita de la línea. Si ya estás ahí, va al principio de la línea.
 
 Ctrl+Inicio va al principio del documento y Ctrl+Fin al final.
+
+Ctrl+flecha arriba y Ctrl+flecha abajo desplazan el texto sin mover el cursor.
 
 F9 dice la posición y el estado del documento.
 

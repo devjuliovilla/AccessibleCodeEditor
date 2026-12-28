@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use accessible_code_editor::app::command;
+use accessible_code_editor::app::{command, field};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -113,7 +113,23 @@ impl App {
             .set(self.wait_for("ventana", || self.find("AccessibleCodeEditorWindow")));
     }
 
+    /// Ventana del editor de otro proceso en el mismo escritorio.
+    fn other_window(&self) -> Option<HWND> {
+        self.all_windows().into_iter().find_map(|(h, pid)| {
+            let mut name = [0; 64];
+            let n = unsafe { GetClassNameW(h, &mut name) } as usize;
+            let editor = String::from_utf16_lossy(&name[..n]) == "AccessibleCodeEditorWindow";
+            (editor && pid != self.process.dwProcessId).then_some(h)
+        })
+    }
+
     fn windows(&self) -> Vec<HWND> {
+        let mine = |(h, pid)| (pid == self.process.dwProcessId).then_some(h);
+        self.all_windows().into_iter().filter_map(mine).collect()
+    }
+
+    /// Ventanas visibles del escritorio de la prueba y su proceso.
+    fn all_windows(&self) -> Vec<(HWND, u32)> {
         unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
             unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
             true.into()
@@ -126,12 +142,14 @@ impl App {
                 LPARAM(&raw mut all as isize),
             )
         };
-        all.retain(|&h| {
-            let mut pid = 0;
-            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
-            pid == self.process.dwProcessId && unsafe { IsWindowVisible(h) }.as_bool()
-        });
-        all
+        all.retain(|&h| unsafe { IsWindowVisible(h) }.as_bool());
+        all.into_iter()
+            .map(|h| {
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+                (h, pid)
+            })
+            .collect()
     }
 
     fn find(&self, class: &str) -> Option<HWND> {
@@ -252,6 +270,61 @@ impl App {
         self.wait_for("cierre del diálogo", || {
             (!unsafe { IsWindow(Some(dialog)) }.as_bool()).then_some(())
         });
+    }
+
+    /// Escribe en un campo de un diálogo propio.
+    fn fill(&self, id: u16, text: &str) {
+        let field = unsafe { GetDlgItem(Some(self.dialog()), id.into()) }.unwrap();
+        let text = HSTRING::from(text);
+        unsafe {
+            SendMessageW(
+                field,
+                WM_SETTEXT,
+                None,
+                Some(LPARAM(text.as_ptr() as isize)),
+            )
+        };
+    }
+
+    fn press(&self, button: u16) {
+        let target = Some(self.dialog());
+        unsafe { PostMessageW(target, WM_COMMAND, WPARAM(button.into()), LPARAM(0)) }.unwrap();
+    }
+
+    fn wait_no_dialog(&self) {
+        self.wait_for("cierre del diálogo", || {
+            self.find("#32770").is_none().then_some(())
+        });
+    }
+
+    fn selected(&self) -> (i32, i32) {
+        unsafe {
+            let selection = self.text_model().GetSelection().unwrap();
+            (selection.GetStart().unwrap(), selection.GetEnd().unwrap())
+        }
+    }
+
+    fn select(&self, start: i32, end: i32) {
+        unsafe {
+            let selection = self.text_model().GetSelection().unwrap();
+            selection.SetRange(start, end).unwrap();
+        }
+    }
+
+    fn text(&self) -> String {
+        unsafe {
+            let range = self.text_model().Range(0, i32::MAX).unwrap();
+            // El control añade siempre un salto final propio.
+            let text = string(&range.GetText().unwrap());
+            text.strip_suffix('\r').unwrap_or(&text).to_owned()
+        }
+    }
+
+    fn wait_text(&self, expected: &str) {
+        self.wait_for(
+            &format!("texto {expected:?}, hay {:?}", self.text()),
+            || (self.text() == expected).then_some(()),
+        );
     }
 
     fn has_exited(&self, wait: Duration) -> bool {
@@ -552,6 +625,185 @@ fn a_screen_reader_can_read_and_hear_the_editor() {
         std::thread::sleep(Duration::from_millis(800));
         assert!(heard.try_recv().is_err());
     }
+}
+
+#[test]
+fn searching_and_replacing() {
+    let file = TempFile::new("buscar.cs", b"uno dos\r\nUno tres\r\nuno\r\n");
+    let app = App::start(Some(&file.0));
+    app.command(command::FIND);
+    // Sin texto y sin resultados, el diálogo sigue abierto.
+    app.press(field::NEXT);
+    app.fill(field::FIND, "nada");
+    app.press(field::NEXT);
+    std::thread::sleep(Duration::from_millis(100));
+    app.fill(field::FIND, "uno");
+    app.press(field::NEXT);
+    app.wait_no_dialog();
+    assert_eq!(app.selected(), (0, 3));
+    app.command(command::FIND_NEXT);
+    app.wait_for("segundo", || (app.selected() == (8, 11)).then_some(()));
+    app.command(command::FIND_PREVIOUS);
+    app.wait_for("primero", || (app.selected() == (0, 3)).then_some(()));
+    app.command(command::FIND_PREVIOUS);
+    app.wait_for("vuelta", || (app.selected() == (17, 20)).then_some(()));
+    app.wait_title("buscar.cs");
+
+    app.select(0, 0);
+    app.command(command::REPLACE);
+    app.fill(field::REPLACE, "1");
+    app.press(field::NEXT);
+    app.press(field::REPLACE_ONE);
+    app.wait_text("1 dos\rUno tres\runo\r");
+    app.press(field::REPLACE_ALL);
+    // Primero se cancela la confirmación y después se acepta.
+    let confirmation = || {
+        app.wait_for("confirmación", || {
+            let dialog = app.find("#32770")?;
+            let own = unsafe { GetDlgItem(Some(dialog), field::FIND.into()) }.is_ok();
+            (!own).then_some(dialog)
+        })
+    };
+    let answer = |button: usize| {
+        let dialog = confirmation();
+        unsafe { PostMessageW(Some(dialog), TDM_CLICK_BUTTON, WPARAM(button), LPARAM(0)) }.unwrap();
+        app.wait_for("respuesta", || {
+            (!unsafe { IsWindow(Some(dialog)) }.as_bool()).then_some(())
+        });
+    };
+    answer(CANCEL);
+    app.wait_text("1 dos\rUno tres\runo\r");
+    app.press(field::REPLACE_ALL);
+    answer(FIRST);
+    app.wait_no_dialog();
+    app.wait_text("1 dos\r1 tres\r1\r");
+    app.command(command::UNDO);
+    app.wait_text("1 dos\rUno tres\runo\r");
+    app.command(command::UNDO);
+    app.wait_title("buscar.cs");
+}
+
+#[test]
+fn going_to_a_line() {
+    let file = TempFile::new("linea.cs", b"uno\ndos\ntres\n");
+    let app = App::start(Some(&file.0));
+    app.command(command::GO_TO_LINE);
+    app.fill(field::LINE, "50");
+    app.press(field::GO);
+    std::thread::sleep(Duration::from_millis(100));
+    app.fill(field::LINE, "3:2");
+    app.press(field::GO);
+    app.wait_no_dialog();
+    assert_eq!(app.selected(), (9, 9));
+    // Escape cierra sin mover el cursor.
+    app.command(command::GO_TO_LINE);
+    app.fill(field::LINE, "1");
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    assert_eq!(app.selected(), (9, 9));
+}
+
+#[test]
+fn line_commands_are_announced() {
+    let file = TempFile::new("lineas.cs", b"a\n  b\nc\n");
+    let app = App::start(Some(&file.0));
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let run = |id, text: &str, said: &str| {
+        app.command(id);
+        app.wait_text(text);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), said);
+    };
+    run(
+        command::MOVE_DOWN,
+        "  b\ra\rc\r",
+        "Línea movida a la línea 2",
+    );
+    run(command::MOVE_UP, "a\r  b\rc\r", "Línea movida a la línea 1");
+    run(
+        command::MOVE_UP,
+        "a\r  b\rc\r",
+        "Ya está al principio del documento",
+    );
+    run(command::COMMENT, "// a\r  b\rc\r", "Línea comentada");
+    run(command::COMMENT, "a\r  b\rc\r", "Línea descomentada");
+    run(
+        command::DUPLICATE,
+        "a\ra\r  b\rc\r",
+        "Línea duplicada en la línea 2",
+    );
+    run(
+        command::DELETE_LINE,
+        "a\r  b\rc\r",
+        "Línea eliminada. Ahora, línea 2: b",
+    );
+    // Tab con varias líneas seleccionadas no las sustituye por un tabulador.
+    app.select(0, 6);
+    app.type_text("\t");
+    app.wait_text("  a\r    b\rc\r");
+    assert_eq!(heard.recv_timeout(WAIT).unwrap(), "Sangría aumentada");
+    run(command::OUTDENT, "a\r  b\rc\r", "Sangría reducida");
+    app.select(0, 0);
+    app.command(command::FIND);
+    app.fill(field::FIND, "B");
+    app.press(field::NEXT);
+    assert_eq!(heard.recv_timeout(WAIT).unwrap(), "1 de 1, línea 2: b");
+    app.command(command::FIND_NEXT);
+    let again = heard.recv_timeout(WAIT).unwrap();
+    assert_eq!(again, "Desde el principio. 1 de 1, línea 2: b");
+}
+
+#[test]
+fn dialog_fields_have_accessible_names() {
+    let app = App::start(None);
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let check = |id: u16, name: &str, kind| unsafe {
+        let field = GetDlgItem(Some(app.dialog()), id.into()).unwrap();
+        let element = automation.ElementFromHandle(field).unwrap();
+        assert_eq!(string(&element.CurrentName().unwrap()), name);
+        assert_eq!(element.CurrentControlType().unwrap(), kind);
+        assert!(element.CurrentIsKeyboardFocusable().unwrap().as_bool());
+    };
+    app.command(command::REPLACE);
+    check(field::FIND, "Buscar:", UIA_EditControlTypeId);
+    check(field::REPLACE, "Reemplazar por:", UIA_EditControlTypeId);
+    check(
+        field::MATCH_CASE,
+        "Coincidir mayúsculas",
+        UIA_CheckBoxControlTypeId,
+    );
+    check(
+        field::WHOLE_WORD,
+        "Solo palabras completas",
+        UIA_CheckBoxControlTypeId,
+    );
+    check(
+        field::REPLACE_ALL,
+        "Reemplazar todo",
+        UIA_ButtonControlTypeId,
+    );
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    app.command(command::GO_TO_LINE);
+    check(field::LINE, "Línea, de 1 a 1:", UIA_EditControlTypeId);
+}
+
+#[test]
+fn new_window_is_another_process() {
+    let app = App::start(None);
+    app.command(command::NEW_WINDOW);
+    let other = app.wait_for("segunda ventana", || app.other_window());
+    unsafe { PostMessageW(Some(other), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    app.wait_for("cierre de la segunda", || {
+        app.other_window().is_none().then_some(())
+    });
+    assert!(!app.has_exited(Duration::ZERO), "la primera sigue abierta");
 }
 
 /// `cargo test --release --test app -- --ignored --nocapture --test-threads=1`
