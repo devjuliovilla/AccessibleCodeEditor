@@ -50,7 +50,7 @@ El menú Edición tiene Comentar o descomentar y muestra el atajo que correspond
 
 Ctrl+F busca. F3 va al resultado siguiente y Mayús+F3 al anterior.
 
-Ctrl+H reemplaza. Reemplazar todo pide confirmación y se deshace con un solo Ctrl+Z.
+Ctrl+H reemplaza. Dentro de ese diálogo, Ctrl+Alt+Intro o Ctrl+Mayús+Intro reemplazan todo. Pide confirmación y se deshace con un solo Ctrl+Z.
 
 Ctrl+G va a una línea. También acepta línea y columna, por ejemplo 12:5.
 
@@ -65,6 +65,16 @@ Ctrl+flecha arriba y Ctrl+flecha abajo desplazan el texto sin mover el cursor.
 F9 dice la posición y el estado del documento.
 
 Alt o F10 abren los menús.
+
+## Cambiar los atajos
+
+En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
+
+Cambia el texto de la derecha, por ejemplo "buscar": "Ctrl+D". Para poner varios atajos, escríbelos entre corchetes y separados por comas. Para quitar uno, deja las comillas vacías. Los cambios se aplican al guardar.
+
+Si algo está mal escrito o repetido, el editor lo explica y usa el valor por defecto. Para recuperar todos los atajos originales, borra el archivo.
+
+No se admiten letras sin Ctrl o Alt, porque impedirían escribir. Tampoco Ctrl+Alt con letras o signos, porque equivale a AltGr, ni la tecla Insert, que usa NVDA.
 
 ## Color
 

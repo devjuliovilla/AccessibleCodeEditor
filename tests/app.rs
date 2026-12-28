@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use accessible_code_editor::app::{command, field};
@@ -19,11 +20,14 @@ use windows::Win32::System::StationsAndDesktops::{
     CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, SetThreadDesktop,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
-    WaitForSingleObject,
+    AttachThreadInput, CreateProcessW, GetCurrentThreadId, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_MENU, VK_RETURN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
 
@@ -43,6 +47,11 @@ struct App {
 
 impl App {
     fn launch(path: Option<&Path>) -> Self {
+        // Una carpeta que no existe: atajos por defecto, nunca los reales.
+        Self::launch_with(path, &std::env::temp_dir().join("ace-sin-configuracion"))
+    }
+
+    fn launch_with(path: Option<&Path>, config: &Path) -> Self {
         // Cada prueba corre en su hilo, que se une a su propio escritorio.
         let name = format!(
             "ace-{}-{:?}",
@@ -72,6 +81,10 @@ impl App {
             ..Default::default()
         };
         let mut process = PROCESS_INFORMATION::default();
+        // El programa hereda la variable; de una en una para no mezclarlas.
+        static ENVIRONMENT: Mutex<()> = Mutex::new(());
+        let _guard = ENVIRONMENT.lock().unwrap_or_else(PoisonError::into_inner);
+        unsafe { std::env::set_var("ACCESSIBLE_CODE_EDITOR_CONFIG", config) };
         unsafe {
             CreateProcessW(
                 None,
@@ -295,6 +308,37 @@ impl App {
         self.wait_for("cierre del diálogo", || {
             self.find("#32770").is_none().then_some(())
         });
+    }
+
+    /// Pulsa una combinación y espera su efecto con las teclas aún pulsadas.
+    fn chord(
+        &self,
+        target: HWND,
+        modifiers: &[VIRTUAL_KEY],
+        key: VIRTUAL_KEY,
+        done: impl Fn() -> bool,
+    ) {
+        let mut state = [0u8; 256];
+        modifiers
+            .iter()
+            .for_each(|m| state[usize::from(m.0)] = 0x80);
+        unsafe {
+            let (own, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(target, None));
+            AttachThreadInput(own, other, true).unwrap();
+            SetKeyboardState(&state).unwrap();
+            PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
+            self.wait_for("efecto del atajo", || done().then_some(()));
+            SetKeyboardState(&[0; 256]).unwrap();
+            let _ = AttachThreadInput(own, other, false);
+        }
+    }
+
+    /// Texto de una opción del menú.
+    fn menu_text(&self, id: u16) -> String {
+        let mut text = [0; 128];
+        let menu = unsafe { GetMenu(self.window.get()) };
+        let n = unsafe { GetMenuStringW(menu, id.into(), Some(&mut text), MF_BYCOMMAND) };
+        String::from_utf16_lossy(&text[..n as usize])
     }
 
     fn selected(&self) -> (i32, i32) {
@@ -757,6 +801,83 @@ fn line_commands_are_announced() {
 }
 
 #[test]
+fn control_and_arrows_scroll_without_moving_the_caret() {
+    let file = TempFile::new("largo.txt", &b"x\n".repeat(300));
+    let app = App::start(Some(&file.0));
+    let top = || unsafe { SendMessageW(app.editor(), 0x00CE, None, None) }.0;
+    assert_eq!(top(), 0);
+    app.chord(app.editor(), &[VK_CONTROL], VK_DOWN, || top() == 1);
+    assert_eq!(app.selected(), (0, 0));
+}
+
+#[test]
+fn replace_all_has_its_own_keys() {
+    for modifiers in [[VK_CONTROL, VK_MENU], [VK_CONTROL, VK_SHIFT]] {
+        let file = TempFile::new(&format!("todo{}.cs", modifiers[1].0), b"a a\n");
+        let app = App::start(Some(&file.0));
+        app.command(command::REPLACE);
+        app.fill(field::FIND, "a");
+        app.fill(field::REPLACE, "b");
+        let own = app.dialog();
+        let target = unsafe { GetDlgItem(Some(own), field::REPLACE.into()) }.unwrap();
+        app.chord(target, &modifiers, VK_RETURN, || app.dialog() != own);
+        app.answer(FIRST);
+        app.wait_no_dialog();
+        app.wait_text("b b\r");
+    }
+}
+
+#[test]
+fn shortcuts_can_be_changed_in_a_file() {
+    let folder = std::env::temp_dir().join(format!("ace-atajos-{}", std::process::id()));
+    fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("atajos.json");
+    let app = App::launch_with(None, &folder);
+    app.wait_window();
+    assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+F");
+    assert_eq!(
+        app.menu_text(command::EXIT),
+        "&Salir\tAlt+F4 o Ctrl+Mayús+W"
+    );
+
+    // La primera vez crea el archivo con los atajos en uso y lo abre.
+    app.command(command::EDIT_SHORTCUTS);
+    let editor = app.wait_for("editor de atajos", || app.other_window());
+    unsafe { PostMessageW(Some(editor), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    app.wait_for("cierre", || app.other_window().is_none().then_some(()));
+    let json = fs::read_to_string(&file).unwrap();
+    assert!(json.contains(r#""buscar": "Ctrl+F""#), "{json}");
+
+    // Al volver a la ventana se aplican los cambios.
+    let activate = || unsafe {
+        PostMessageW(Some(app.window.get()), WM_ACTIVATE, WPARAM(1), LPARAM(0)).unwrap();
+    };
+    fs::write(&file, json.replace(r#""Ctrl+F""#, r#""Ctrl+D""#)).unwrap();
+    activate();
+    app.wait_for("menú nuevo", || {
+        (app.menu_text(command::FIND) == "&Buscar…\tCtrl+D").then_some(())
+    });
+    app.chord(app.editor(), &[VK_CONTROL], VK_D, || {
+        app.find("#32770").is_some()
+    });
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+
+    // Un error se explica una sola vez y no deja sin atajos.
+    fs::write(&file, "{ esto no es JSON").unwrap();
+    activate();
+    app.answer(CANCEL);
+    assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+F");
+    app.chord(app.editor(), &[VK_CONTROL], VK_F, || {
+        app.find("#32770").is_some()
+    });
+    assert_eq!(fs::read(&file).unwrap(), b"{ esto no es JSON");
+    drop(app);
+    fs::remove_file(&file).unwrap();
+    fs::remove_dir(&folder).unwrap();
+}
+
+#[test]
 fn dialog_fields_have_accessible_names() {
     let app = App::start(None);
     let automation: IUIAutomation = unsafe {
@@ -809,7 +930,7 @@ fn new_window_is_another_process() {
 /// `cargo test --release --test app -- --ignored --nocapture --test-threads=1`
 #[test]
 #[ignore = "medición"]
-fn measure_app() {
+fn measure_start() {
     let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
     let mut starts: Vec<f64> = (0..10)
         .map(|_| {
@@ -833,7 +954,13 @@ fn measure_app() {
         mib(m.WorkingSetSize),
         mib(m.PrivateUsage)
     );
-    drop(app);
+}
+
+/// `cargo test --release --test app measure_files -- --ignored --nocapture`
+#[test]
+#[ignore = "medición"]
+fn measure_files() {
+    let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
     let line = "    private int valor = 12345; // comentario \"x\"\r\n";
     let extreme = "x = 1; ".repeat(1_048_576 / 7);
     for (name, content) in [

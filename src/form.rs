@@ -1,8 +1,12 @@
 //! Diálogos nativos con campos. La plantilla se construye en memoria y Windows
 //! se encarga de Tab, Intro, Escape y las letras de acceso.
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::cell::Cell;
+use std::ptr::null_mut;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{BST_CHECKED, CheckDlgButton, IsDlgButtonChecked};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result};
@@ -168,16 +172,73 @@ struct Session<'a> {
     on_button: &'a dyn Fn(&Form, u16) -> bool,
 }
 
+thread_local! {
+    /// Diálogo abierto y sus atajos, para `translate_keys`.
+    static KEYS: Cell<(HWND, HACCEL)> = const { Cell::new((HWND(null_mut()), HACCEL(null_mut()))) };
+}
+
+/// Atajos propios de un diálogo mientras está abierto.
+struct Keys(Option<(HHOOK, HACCEL)>);
+
+impl Keys {
+    fn install(keys: &[ACCEL]) -> Result<Self> {
+        if keys.is_empty() {
+            return Ok(Self(None));
+        }
+        // SAFETY: el filtro solo afecta a este hilo y se retira en `drop`.
+        unsafe {
+            let table = CreateAcceleratorTableW(keys)?;
+            KEYS.set((HWND::default(), table));
+            let thread = GetCurrentThreadId();
+            let hook = SetWindowsHookExW(WH_MSGFILTER, Some(translate_keys), None, thread)?;
+            Ok(Self(Some((hook, table))))
+        }
+    }
+}
+
+impl Drop for Keys {
+    fn drop(&mut self) {
+        if let Some((hook, table)) = self.0.take() {
+            KEYS.take();
+            // SAFETY: creados en `install`.
+            unsafe {
+                let _ = UnhookWindowsHookEx(hook);
+                let _ = DestroyAcceleratorTable(table);
+            }
+        }
+    }
+}
+
+/// Windows lo llama con cada mensaje de un diálogo antes de que este lo use.
+unsafe extern "system" fn translate_keys(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let (dialog, table) = KEYS.get();
+    // SAFETY: con este código, lParam apunta a un mensaje válido.
+    unsafe {
+        if code == MSGF_DIALOGBOX as i32 && !dialog.is_invalid() {
+            let message = &*(lparam.0 as *const MSG);
+            // Una pregunta abierta encima no recibe estos atajos.
+            if IsChild(dialog, message.hwnd).as_bool()
+                && TranslateAcceleratorW(dialog, table, message) != 0
+            {
+                return LRESULT(1);
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
 /// Muestra el diálogo hasta que `on_button` lo cierra o la persona cancela.
 pub fn show(
     owner: HWND,
     title: &str,
     fields: &[Field],
     buttons: &[(u16, &str)],
+    keys: &[ACCEL],
     on_button: &dyn Fn(&Form, u16) -> bool,
 ) -> Result<()> {
     let template = template(title, fields, buttons);
     let session = Session { fields, on_button };
+    let _keys = Keys::install(keys)?;
     // SAFETY: la plantilla y la sesión viven hasta que se cierra el diálogo.
     let result = unsafe {
         DialogBoxIndirectParamW(
@@ -212,6 +273,7 @@ unsafe extern "system" fn procedure(
         let form = Form(hwnd);
         match message {
             WM_INITDIALOG => {
+                KEYS.set((hwnd, KEYS.get().1));
                 for field in session.fields {
                     match field {
                         Field::Text(_, id, value) => form.set_text(*id, value),
@@ -226,6 +288,12 @@ unsafe extern "system" fn procedure(
                     }
                 }
                 // Windows enfoca el primer campo y selecciona su contenido.
+                1
+            }
+            // Un atajo: se pulsa su botón cuando termine de tratarse la tecla.
+            WM_COMMAND if wparam.0 >> 16 == 1 && lparam.0 == 0 => {
+                let button = WPARAM(wparam.0 & 0xFFFF);
+                let _ = PostMessageW(Some(hwnd), WM_COMMAND, button, LPARAM(0));
                 1
             }
             WM_COMMAND if (wparam.0 >> 16) as u32 == BN_CLICKED => {
