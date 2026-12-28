@@ -89,6 +89,12 @@ pub const ACTIONS: &[Action] = &[
         "Cerrar documento",
         &[ctrl(VK_W), ctrl(VK_F4)],
     ),
+    action(
+        command::REOPEN,
+        "reabrirDocumento",
+        "Reabrir el último documento cerrado",
+        &[ctrl_shift(VK_T)],
+    ),
     action(command::EXIT, "salir", "Salir", &[ctrl_shift(VK_W)]),
     action(command::UNDO, "deshacer", "Deshacer", &[ctrl(VK_Z)]),
     action(command::REDO, "rehacer", "Rehacer", &[ctrl(VK_Y)]),
@@ -173,6 +179,30 @@ pub const ACTIONS: &[Action] = &[
         "desplazarAbajo",
         "Desplazar abajo sin mover el cursor",
         &[ctrl(VK_DOWN)],
+    ),
+    action(
+        command::NEXT_TAB,
+        "documentoSiguiente",
+        "Documento siguiente",
+        &[ctrl(VK_TAB), ctrl(VK_NEXT)],
+    ),
+    action(
+        command::PREVIOUS_TAB,
+        "documentoAnterior",
+        "Documento anterior",
+        &[ctrl_shift(VK_TAB), ctrl(VK_PRIOR)],
+    ),
+    action(
+        command::NEXT_REGION,
+        "cambiarZona",
+        "Cambiar entre el texto y las pestañas",
+        &[plain(VK_F6)],
+    ),
+    action(
+        command::PREVIOUS_REGION,
+        "cambiarZonaAtras",
+        "Cambiar de zona hacia atrás",
+        &[shift(VK_F6)],
     ),
     action(
         command::REPORT,

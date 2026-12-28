@@ -10,21 +10,23 @@ Las decisiones técnicas y las mediciones están en docs/decisiones.md.
 
 # Uso
 
-Después de compilar, el programa queda en target/release/accessible-code-editor.exe. Se puede abrir solo o con la ruta de un archivo como argumento.
+Después de compilar, el programa queda en target/release/accessible-code-editor.exe. Se puede abrir solo o con las rutas de uno o varios archivos como argumentos.
 
 ## Atajos de archivo
 
-Ctrl+N crea un documento nuevo.
+Ctrl+N crea un documento nuevo en otra pestaña.
 
 Ctrl+Mayús+N abre otra ventana del editor. Puedes tener varias a la vez; cada una es un programa independiente.
 
-Ctrl+O abre un archivo.
+Ctrl+O abre un archivo en otra pestaña. Si ya estaba abierto, va a ella.
 
 Ctrl+S guarda.
 
 Ctrl+Mayús+S guarda con otro nombre.
 
 Ctrl+W o Ctrl+F4 cierran el documento.
+
+Ctrl+Mayús+T reabre el último documento cerrado.
 
 Alt+F4 o Ctrl+Mayús+W salen del programa.
 
@@ -53,6 +55,14 @@ Ctrl+F busca. F3 va al resultado siguiente y Mayús+F3 al anterior.
 Ctrl+H reemplaza. Dentro de ese diálogo, Ctrl+Alt+Intro o Ctrl+Mayús+Intro reemplazan todo. Pide confirmación y se deshace con un solo Ctrl+Z.
 
 Ctrl+G va a una línea. También acepta línea y columna, por ejemplo 12:5.
+
+## Pestañas
+
+Ctrl+Tab o Ctrl+Av Pág van al documento siguiente. Ctrl+Mayús+Tab o Ctrl+Re Pág van al anterior.
+
+F6 lleva a la barra de pestañas. Ahí las flechas cambian de documento, e Intro, Escape o F6 vuelven al texto.
+
+Cada pestaña conserva su cursor, su selección y su historial de deshacer. Al salir con varios documentos modificados, el editor pregunta por todos a la vez.
 
 ## Atajos de navegación
 

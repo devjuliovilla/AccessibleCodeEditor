@@ -11,3 +11,4 @@ pub mod lines;
 pub mod search;
 pub mod shortcuts;
 pub mod storage;
+pub mod tabs;

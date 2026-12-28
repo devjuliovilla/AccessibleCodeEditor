@@ -138,6 +138,12 @@ impl Editor {
         .0
     }
 
+    /// Destruye el control. Después solo queda soltar este valor.
+    pub fn destroy(&self) {
+        // SAFETY: ventana creada por este mismo hilo.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
+    }
+
     pub fn hwnd(&self) -> HWND {
         self.hwnd
     }
