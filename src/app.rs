@@ -773,7 +773,7 @@ impl App {
         self.tabs.remove(index);
         self.activate(index.min(self.docs.borrow().len() - 1));
         doc.editor.destroy();
-        self.announce(&format!("Cerrado {name}. Ahora, {}", self.doc().label()));
+        self.announce(&format!("Cerrado {name}. Activo, {}", self.doc().label()));
     }
 
     fn reopen(&self) {
