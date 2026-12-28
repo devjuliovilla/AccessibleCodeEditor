@@ -15,7 +15,8 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_UNICODETEXT, RevokeDragDrop};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{
-    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_SCROLLCARET, EM_SETREADONLY, EM_UNDO,
+    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_LINESCROLL, EM_SCROLLCARET,
+    EM_SETREADONLY, EM_UNDO,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
@@ -225,6 +226,11 @@ impl Editor {
     pub fn show(&self, selection: Selection) {
         self.select(selection);
         self.send(EM_SCROLLCARET, 0, 0);
+    }
+
+    /// Desplaza la vista sin mover el cursor.
+    pub fn scroll_lines(&self, lines: isize) {
+        self.send(EM_LINESCROLL, 0, lines);
     }
 
     /// Aplica una sustitución como una sola acción de deshacer.

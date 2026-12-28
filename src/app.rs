@@ -66,6 +66,8 @@ pub mod command {
     pub const GO_END: u16 = 402;
     pub const REPORT: u16 = 403;
     pub const GO_TO_LINE: u16 = 404;
+    pub const SCROLL_UP: u16 = 405;
+    pub const SCROLL_DOWN: u16 = 406;
     pub const SHORTCUTS: u16 = 501;
     pub const ABOUT: u16 = 502;
 }
@@ -115,6 +117,7 @@ Ctrl+F: buscar\nF3 y Mayús+F3: resultado siguiente y anterior\nCtrl+H: reemplaz
 Ctrl+G: ir a la línea\nAlt+flecha arriba y Alt+flecha abajo: mover la línea\n\
 Alt+Mayús+flecha abajo: duplicar la línea\nCtrl+Mayús+K: eliminar la línea\n\
 Tab y Mayús+Tab con varias líneas: cambiar la sangría\nCtrl+Inicio y Ctrl+Fin: principio y final\n\
+Ctrl+flecha arriba y Ctrl+flecha abajo: desplazar sin mover el cursor\n\
 F9: posición y estado del documento\nAlt o F10: menús";
 
 /// Archivo asociado al documento.
@@ -221,6 +224,8 @@ fn accelerators() -> Vec<ACCEL> {
         letter(ctrl | FSHIFT, 'K', command::DELETE_LINE),
         key(FVIRTKEY, VK_F3, command::FIND_NEXT),
         key(FVIRTKEY | FSHIFT, VK_F3, command::FIND_PREVIOUS),
+        key(ctrl, VK_UP, command::SCROLL_UP),
+        key(ctrl, VK_DOWN, command::SCROLL_DOWN),
         key(FVIRTKEY | FALT, VK_UP, command::MOVE_UP),
         key(FVIRTKEY | FALT, VK_DOWN, command::MOVE_DOWN),
         key(FVIRTKEY | FALT | FSHIFT, VK_DOWN, command::DUPLICATE),
@@ -283,6 +288,9 @@ fn build_menu() -> Result<HMENU> {
         Some((command::GO_TO_LINE, "Ir a la &línea…\tCtrl+G")),
         Some((command::GO_START, "Ir al &principio\tCtrl+Inicio")),
         Some((command::GO_END, "Ir al &final\tCtrl+Fin")),
+        None,
+        Some((command::SCROLL_UP, "Desplazar a&rriba\tCtrl+Flecha arriba")),
+        Some((command::SCROLL_DOWN, "Desplazar a&bajo\tCtrl+Flecha abajo")),
         None,
         Some((command::REPORT, "Posición y &estado\tF9")),
     ];
@@ -1396,6 +1404,8 @@ impl App {
             command::REPLACE => self.show_search(true),
             command::FIND_NEXT => self.find_again(true),
             command::FIND_PREVIOUS => self.find_again(false),
+            command::SCROLL_UP => self.editor.scroll_lines(-1),
+            command::SCROLL_DOWN => self.editor.scroll_lines(1),
             command::GO_TO_LINE => self.show_go_to_line(),
             command::MOVE_UP..=command::OUTDENT => self.edit_lines(id),
             command::CUT => self.editor.cut(),

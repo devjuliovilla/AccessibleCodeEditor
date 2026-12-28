@@ -60,6 +60,8 @@ Inicio va a la primera letra escrita de la línea. Si ya estás ahí, va al prin
 
 Ctrl+Inicio va al principio del documento y Ctrl+Fin al final.
 
+Ctrl+flecha arriba y Ctrl+flecha abajo desplazan el texto sin mover el cursor.
+
 F9 dice la posición y el estado del documento.
 
 Alt o F10 abren los menús.

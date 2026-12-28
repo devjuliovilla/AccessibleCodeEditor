@@ -554,3 +554,22 @@ fn replacing_everything_is_one_undo_step() {
     assert_eq!(host.string(), source);
     assert!(!host.editor.can_undo());
 }
+
+#[test]
+fn scrolling_keeps_the_caret_and_the_text() {
+    let source = "línea\r".repeat(200);
+    let host = Host::with(&source);
+    let caret = Selection { start: 3, end: 3 };
+    host.editor.select(caret);
+    host.editor.scroll_lines(1);
+    host.editor.scroll_lines(1);
+    assert_eq!(host.editor.first_visible_line(), 2);
+    host.editor.scroll_lines(-1);
+    assert_eq!(host.editor.first_visible_line(), 1);
+    host.editor.scroll_lines(-1);
+    host.editor.scroll_lines(-1);
+    assert_eq!(host.editor.first_visible_line(), 0);
+    assert_eq!(host.editor.selection(), caret);
+    assert_eq!(host.string(), source);
+    assert!(!host.editor.can_undo());
+}
