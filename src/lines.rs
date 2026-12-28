@@ -178,37 +178,44 @@ fn leading(line: &[u16]) -> usize {
 
 /// Sangría que ya usa el documento: la de su primera línea sangrada. Un solo
 /// espacio suele ser parte de un comentario y no cuenta.
-fn indent_unit(text: &[u16]) -> Vec<u16> {
+pub fn indent_unit(text: &[u16]) -> Option<Vec<u16>> {
     for line in text.split(|&u| u == CR) {
         let lead = &line[..leading(line)];
         if lead.len() == line.len() {
             continue;
         }
         if lead.first() == Some(&TAB) {
-            return vec![TAB];
+            return Some(vec![TAB]);
         }
         let spaces = lead.iter().take_while(|&&u| u == SPACE).count();
         if (2..=8).contains(&spaces) {
-            return vec![SPACE; spaces];
+            return Some(vec![SPACE; spaces]);
         }
     }
-    vec![TAB]
+    None
+}
+
+/// Lo que inserta Tab en una columna, contada desde 0.
+pub fn tab_text(unit: &[u16], column: usize) -> Vec<u16> {
+    if unit.first() == Some(&TAB) {
+        return vec![TAB];
+    }
+    let width = unit.len().max(1);
+    vec![SPACE; width - column % width]
 }
 
 /// `None` si todas las líneas están vacías.
-pub fn indent(text: &[u16], selection: Selection) -> Option<Edit> {
-    let unit = indent_unit(text);
+pub fn indent(text: &[u16], selection: Selection, unit: &[u16]) -> Option<Edit> {
     let changes: Vec<Change> = each_line(text, selection)
         .into_iter()
         .filter(|(start, end)| start < end)
-        .map(|(start, _)| (start, 0, unit.clone()))
+        .map(|(start, _)| (start, 0, unit.to_vec()))
         .collect();
     apply(text, selection, &changes)
 }
 
 /// `None` si ninguna línea tiene sangría.
-pub fn outdent(text: &[u16], selection: Selection) -> Option<Edit> {
-    let unit = indent_unit(text);
+pub fn outdent(text: &[u16], selection: Selection, unit: &[u16]) -> Option<Edit> {
     let width = if unit[0] == TAB { 4 } else { unit.len() };
     let changes: Vec<Change> = each_line(text, selection)
         .into_iter()
@@ -331,7 +338,22 @@ mod tests {
     }
 
     #[test]
+    fn tab_reaches_the_next_stop() {
+        let spaces = [SPACE; 4];
+        assert_eq!(tab_text(&spaces, 0).len(), 4);
+        assert_eq!(tab_text(&spaces, 3).len(), 1);
+        assert_eq!(tab_text(&[TAB], 3), [TAB]);
+        assert_eq!(
+            indent_unit(&"a\rb".encode_utf16().collect::<Vec<_>>()),
+            None
+        );
+    }
+
+    #[test]
     fn indents_with_the_document_style() {
+        let unit = |t: &[u16]| indent_unit(t).unwrap_or(vec![TAB]);
+        let indent = |t: &[u16], s| super::indent(t, s, &unit(t));
+        let outdent = |t: &[u16], s| super::outdent(t, s, &unit(t));
         check(indent, "x\n  y\n|a\n\nb|", Some("x\n  y\n|  a\n\n  b|"));
         check(indent, "a|", Some("\ta|"));
         check(

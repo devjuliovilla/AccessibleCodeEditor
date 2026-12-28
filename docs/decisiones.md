@@ -171,3 +171,21 @@ Los avisos de Windows leen su texto, pero no permiten recorrerlo. Por eso la lis
 ## Mediciones con carpeta
 
 Medido el 28 de diciembre de 2026 con la carpeta de este proyecto. Con el árbol abierto usa 17,6 MiB de working set y 2,5 privados. Después de abrir por nombre, 19,8 y 2,7. La lista de archivos apareció en 58 ms.
+
+## Preferencias
+
+Se guardan en preferencias.json, junto a atajos.json. Un valor incorrecto se explica y se usa el de por defecto. Al guardar se conservan las entradas desconocidas, y un archivo con errores de JSON no se sobrescribe.
+
+El árbol va a la derecha por defecto, a petición del propietario.
+
+En alto contraste siempre mandan los colores de Windows, aunque se elija otro tema. La sangría que ya usa un archivo tiene prioridad sobre la preferida.
+
+Cambiar letra, tabulador o tema no entra en el historial de deshacer.
+
+## Lenguajes
+
+Las gramáticas vienen de two-face 0.5.3, con licencia MIT o Apache 2.0. La de PowerShell es propia y sencilla, porque ese paquete no la incluye en la variante sin código en C. JSX se colorea con la gramática de TSX. Razor se colorea como HTML: el código C# de la página queda sin color.
+
+## Mediciones con más lenguajes
+
+Medido el 28 de diciembre de 2026. El ejecutable ocupa 4,0 MB; antes, 3,0. El arranque en caliente sigue en 76 ms de mediana. Un archivo de 10 KiB con color usa 33,9 MiB de working set y 16,8 privados.

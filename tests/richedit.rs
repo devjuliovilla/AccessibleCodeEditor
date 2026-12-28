@@ -219,6 +219,35 @@ fn coloring_leaves_text_selection_scroll_and_undo_alone() {
 }
 
 #[test]
+fn appearance_changes_leave_text_and_undo_alone() {
+    let _turn = turn();
+    let host = Host::with(CODE);
+    let editor = &host.editor;
+    host.type_text("abc");
+    let edited = editor.text();
+    type Change = fn(&Editor);
+    let changes: [(&str, Change); 6] = [
+        ("letra", |e| e.set_font_name("Courier New")),
+        ("tamaño", |e| e.set_font_size(30)),
+        ("tabulador", |e| e.set_tab_width(2, "Courier New")),
+        ("ajuste", |e| e.set_wrap(true)),
+        ("tema", |e| e.set_colors(Some((0x00E6_E6E6, 0x001E_1E1E)))),
+        ("sistema", |e| e.set_colors(None)),
+    ];
+    for (name, change) in changes {
+        change(editor);
+        assert_eq!(editor.text(), edited, "{name}");
+        assert!(editor.undo(), "{name}");
+        assert_eq!(editor.text(), units(CODE), "{name}");
+        assert!(!editor.can_undo(), "{name}");
+        change(editor);
+        assert!(editor.can_redo(), "{name}");
+        editor.redo();
+        assert_eq!(editor.text(), edited, "{name}");
+    }
+}
+
+#[test]
 fn redo_survives_coloring_after_undo() {
     let _turn = turn();
     let host = Host::with(CODE);
@@ -495,8 +524,8 @@ fn line_commands_match_the_control_and_undo_at_once() {
         ("bajar", lines::move_down),
         ("duplicar", |t, s| Some(lines::duplicate(t, s))),
         ("eliminar", lines::delete),
-        ("sangrar", lines::indent),
-        ("quitar sangría", lines::outdent),
+        ("sangrar", |t, s| lines::indent(t, s, &units("  "))),
+        ("quitar sangría", |t, s| lines::outdent(t, s, &units("  "))),
         ("comentar", |t, s| {
             lines::toggle_comment(t, s, "//").map(|r| r.0)
         }),

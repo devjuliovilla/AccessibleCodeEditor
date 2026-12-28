@@ -76,6 +76,14 @@ Ctrl+Mayús+E va al árbol, Ctrl+B lo muestra o lo oculta y F5 lo actualiza.
 
 F6 pasa por el texto, el árbol y las pestañas.
 
+## Preferencias
+
+Ctrl+coma abre las preferencias: letra, tamaño, ancho del tabulador, tema, color, lado del árbol, carpetas ignoradas, ajuste de línea y sangría con espacios. También se pueden cambiar en el archivo preferencias.json, con el botón Editar el JSON.
+
+Ctrl+más y Ctrl+menos cambian el tamaño de la letra, y Ctrl+0 vuelve al original. Alt+Z activa o quita el ajuste de línea.
+
+Ctrl+K y después Ctrl+M eligen el lenguaje del documento. En el menú Editar está Solo lectura, para leer un archivo sin riesgo de cambiarlo.
+
 ## Atajos de navegación
 
 Inicio va a la primera letra escrita de la línea. Si ya estás ahí, va al principio de la línea.

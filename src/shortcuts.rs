@@ -199,6 +199,48 @@ pub const ACTIONS: &[Action] = &[
         "Comentar o descomentar",
         &[ctrl(VK_OEM_2)],
     ),
+    action(
+        command::PREFERENCES,
+        "preferencias",
+        "Preferencias",
+        &[ctrl(VK_OEM_COMMA)],
+    ),
+    action(
+        command::ZOOM_IN,
+        "letraMasGrande",
+        "Letra más grande",
+        &[ctrl(VK_OEM_PLUS)],
+    ),
+    action(
+        command::ZOOM_OUT,
+        "letraMasPequena",
+        "Letra más pequeña",
+        &[ctrl(VK_OEM_MINUS)],
+    ),
+    action(
+        command::ZOOM_RESET,
+        "letraNormal",
+        "Tamaño de letra original",
+        &[ctrl(VK_0)],
+    ),
+    action(
+        command::WRAP,
+        "ajusteDeLinea",
+        "Ajustar las líneas al ancho de la ventana",
+        &[alt(VK_Z)],
+    ),
+    action(
+        command::LANGUAGE,
+        "elegirLenguaje",
+        "Elegir el lenguaje del documento",
+        &[then(ctrl(VK_K), ctrl(VK_M))],
+    ),
+    action(
+        command::READ_ONLY,
+        "soloLectura",
+        "Activar o quitar solo lectura",
+        &[],
+    ),
     action(command::INDENT, "aumentarSangria", "Aumentar sangría", &[]),
     action(command::OUTDENT, "reducirSangria", "Reducir sangría", &[]),
     action(command::COLOR, "colorearSintaxis", "Colorear sintaxis", &[]),
@@ -457,20 +499,9 @@ impl Shortcuts {
     pub fn parse(json: &str) -> (Self, Vec<String>) {
         let mut result = Self::default();
         let mut problems = Vec::new();
-        let entries = match serde_json::from_str(json) {
-            Ok(Value::Object(entries)) => entries,
-            Ok(_) => {
-                problems.push("El archivo debe empezar con una llave y terminar con otra.".into());
-                return (result, problems);
-            }
-            Err(e) => {
-                problems.push(format!(
-                    "El JSON tiene un error en la línea {}, columna {}.",
-                    e.line(),
-                    e.column()
-                ));
-                return (result, problems);
-            }
+        let entries = match parse_object(json) {
+            Ok(entries) => entries,
+            Err(problem) => return (result, vec![problem]),
         };
         for name in entries.keys() {
             if !ACTIONS.iter().any(|a| a.name == name) {
@@ -604,8 +635,21 @@ fn parse_value(value: &Value) -> Result<Vec<Shortcut>, String> {
     }
 }
 
+/// Entradas de un archivo de configuración, o la explicación de su error.
+pub(crate) fn parse_object(json: &str) -> Result<serde_json::Map<String, Value>, String> {
+    match serde_json::from_str(json) {
+        Ok(Value::Object(entries)) => Ok(entries),
+        Ok(_) => Err("El archivo debe empezar con una llave y terminar con otra.".into()),
+        Err(e) => Err(format!(
+            "El JSON tiene un error en la línea {}, columna {}.",
+            e.line(),
+            e.column()
+        )),
+    }
+}
+
 /// Carpeta de configuración de la persona.
-fn folder() -> Option<PathBuf> {
+pub(crate) fn folder() -> Option<PathBuf> {
     // Permite que las pruebas no lean la configuración real.
     if let Some(folder) = std::env::var_os("ACCESSIBLE_CODE_EDITOR_CONFIG") {
         return Some(folder.into());
@@ -682,7 +726,10 @@ mod tests {
             .collect();
         assert_eq!(k.len(), 1);
         let second: Vec<_> = s.second_step(k[0].cmd).iter().map(|a| a.cmd).collect();
-        assert_eq!(second, [command::NEW, command::OPEN_FOLDER]);
+        assert_eq!(
+            second,
+            [command::NEW, command::OPEN_FOLDER, command::LANGUAGE]
+        );
         // Un atajo de un paso y otro que empieza igual no pueden convivir.
         let (_, problems) = Shortcuts::parse(r#"{ "buscar": "Ctrl+K", "nuevo": "Ctrl+K F5" }"#);
         assert_eq!(problems.len(), 1);

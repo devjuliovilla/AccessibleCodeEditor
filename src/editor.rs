@@ -3,10 +3,15 @@
 //! No se cambia la clase ni el proveedor accesible del control: NVDA reconoce
 //! `RICHEDIT50W` y lo lee mediante su Text Object Model.
 
+use std::cell::Cell;
+
 use windows::Win32::Foundation::{
-    COLORREF, E_NOINTERFACE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, E_NOINTERFACE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::DEFAULT_CHARSET;
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, DEFAULT_CHARSET, DeleteObject, EnumFontFamiliesExW, FIXED_PITCH, GetDC,
+    GetTextExtentPoint32W, LOGFONTW, ReleaseDC, SelectObject, TEXTMETRICW,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
 };
@@ -24,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BSTR, IUnknown, Interface, Result, w};
+use windows::core::{BSTR, HSTRING, IUnknown, Interface, Result, w};
 
 use crate::app::command;
 use crate::document::{CR, normalize};
@@ -39,6 +44,8 @@ const FONT_POINTS: i32 = 11;
 pub struct Editor {
     hwnd: HWND,
     document: ITextDocument,
+    /// Color del texto sin resaltar; `None` es el de Windows.
+    foreground: Cell<Option<u32>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +81,11 @@ impl Editor {
                 None,
             )?;
             let document = text_document(hwnd)?;
-            let editor = Self { hwnd, document };
+            let editor = Self {
+                hwnd,
+                document,
+                foreground: Cell::new(None),
+            };
             editor.configure();
             Ok(editor)
         }
@@ -119,6 +130,70 @@ impl Editor {
             SCF_DEFAULT as usize,
             &raw const format as isize,
         );
+    }
+
+    /// Cambia la letra sin tocar colores ni historial.
+    pub fn set_font_name(&self, name: &str) {
+        let mut format = CHARFORMATW {
+            cbSize: size_of::<CHARFORMATW>() as u32,
+            dwMask: CFM_FACE | CFM_CHARSET,
+            bCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        let room = format.szFaceName.len() - 1;
+        for (slot, unit) in format.szFaceName[..room]
+            .iter_mut()
+            .zip(name.encode_utf16())
+        {
+            *slot = unit;
+        }
+        self.format_all(&format);
+    }
+
+    fn format_all(&self, format: &CHARFORMATW) {
+        let format = &raw const *format as isize;
+        // Sin la pausa, el formato por defecto añade un paso a Deshacer.
+        if let Ok(_paused) = self.paint() {
+            self.send(EM_SETCHARFORMAT, SCF_DEFAULT as usize, format);
+            self.send(EM_SETCHARFORMAT, SCF_ALL as usize, format);
+        }
+    }
+
+    /// Colores del texto sin resaltar y del fondo; `None` usa los de Windows.
+    pub fn set_colors(&self, colors: Option<(u32, u32)>) {
+        self.foreground.set(colors.map(|c| c.0));
+        let (system, background) = colors.map_or((1, 0), |c| (0, c.1));
+        self.send(EM_SETBKGNDCOLOR, system, background as isize);
+        self.format_all(&CHARFORMATW {
+            cbSize: size_of::<CHARFORMATW>() as u32,
+            dwMask: CFM_COLOR,
+            dwEffects: if colors.is_none() {
+                CFE_AUTOCOLOR
+            } else {
+                Default::default()
+            },
+            crTextColor: COLORREF(colors.map_or(0, |c| c.0)),
+            ..Default::default()
+        });
+    }
+
+    /// Tamaño de letra en puntos, como ampliación: no cambia el formato.
+    pub fn set_font_size(&self, points: u32) {
+        self.send(EM_SETZOOM, points as usize, FONT_POINTS as isize);
+    }
+
+    /// Ancho del tabulador en columnas de la letra indicada.
+    pub fn set_tab_width(&self, columns: u32, font: &str) {
+        let points = columns as f32 * FONT_POINTS as f32 * digit_ratio(font);
+        if let Ok(_paused) = self.paint() {
+            // SAFETY: objeto COM del hilo de interfaz.
+            let _ = unsafe { self.document.SetDefaultTabStop(points) };
+        }
+    }
+
+    /// Parte en varias filas las líneas que no caben en la ventana.
+    pub fn set_wrap(&self, wrap: bool) {
+        self.send(EM_SETTARGETDEVICE, 0, isize::from(!wrap));
     }
 
     fn enable_events(&self) {
@@ -354,7 +429,8 @@ pub struct Painter<'a> {
 
 impl Painter<'_> {
     pub fn reset(&self, start: usize, end: usize) -> Result<()> {
-        self.color(start, end, tomAutoColor.0)
+        let plain = self.editor.foreground.get();
+        self.color(start, end, plain.map_or(tomAutoColor.0, |c| c as i32))
     }
 
     pub fn span(&self, span: &Span) -> Result<()> {
@@ -574,25 +650,99 @@ fn smart_home(hwnd: HWND, extend: bool) -> bool {
     jump().unwrap_or(false)
 }
 
+/// Letras de ancho fijo instaladas, en orden alfabético.
+pub fn fixed_fonts() -> Vec<String> {
+    unsafe extern "system" fn collect(
+        font: *const LOGFONTW,
+        _metrics: *const TEXTMETRICW,
+        _kind: u32,
+        list: LPARAM,
+    ) -> i32 {
+        // SAFETY: Windows entrega una letra válida y `list` es la lista de abajo.
+        unsafe {
+            let font = &*font;
+            let end = font.lfFaceName.iter().position(|&u| u == 0);
+            let name = String::from_utf16_lossy(&font.lfFaceName[..end.unwrap_or(32)]);
+            // Las que empiezan por arroba son para escritura vertical.
+            if font.lfPitchAndFamily & 3 == FIXED_PITCH.0 && !name.starts_with('@') {
+                (*(list.0 as *mut Vec<String>)).push(name);
+            }
+        }
+        1
+    }
+    let mut fonts: Vec<String> = Vec::new();
+    let every = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    // SAFETY: la lista vive durante la llamada.
+    unsafe {
+        let screen = GetDC(None);
+        let list = LPARAM(&raw mut fonts as isize);
+        EnumFontFamiliesExW(screen, &every, Some(collect), list, 0);
+        ReleaseDC(None, screen);
+    }
+    fonts.sort_by_key(|f| f.to_lowercase());
+    fonts.dedup();
+    fonts
+}
+
+/// Ancho de un dígito respecto al tamaño de la letra.
+fn digit_ratio(font: &str) -> f32 {
+    const EM: i32 = 1000;
+    let mut size = SIZE::default();
+    // SAFETY: se restaura el objeto anterior antes de borrar la letra.
+    unsafe {
+        let screen = GetDC(None);
+        let font = CreateFontW(
+            -EM,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            0,
+            &HSTRING::from(font),
+        );
+        let previous = SelectObject(screen, font.into());
+        let _ = GetTextExtentPoint32W(screen, &[u16::from(b'0')], &mut size);
+        SelectObject(screen, previous);
+        let _ = DeleteObject(font.into());
+        ReleaseDC(None, screen);
+    }
+    if size.cx > 0 {
+        size.cx as f32 / EM as f32
+    } else {
+        0.55
+    }
+}
+
 /// Mayús+Tab reduce la sangría y Tab la aumenta si hay varias líneas
-/// seleccionadas. En otro caso el control inserta un tabulador.
+/// seleccionadas. En otro caso la ventana principal decide entre tabulador y
+/// espacios; si no responde, el control inserta un tabulador.
 fn tab(hwnd: HWND) -> bool {
     let id = if is_down(VK_SHIFT) {
         command::OUTDENT
     } else if selects_a_break(hwnd) {
         command::INDENT
     } else {
-        return false;
+        command::INSERT_TAB
     };
     // La parte alta en 1 indica que la orden viene del teclado, no de un menú.
     let wparam = WPARAM(usize::from(id) | 1 << 16);
     // SAFETY: la ventana principal atiende la orden en este mismo hilo.
     unsafe {
-        if let Ok(parent) = GetParent(hwnd) {
-            SendMessageW(parent, WM_COMMAND, Some(wparam), None);
-        }
+        let answer = GetParent(hwnd).map_or(LRESULT(0), |p| {
+            SendMessageW(p, WM_COMMAND, Some(wparam), None)
+        });
+        id != command::INSERT_TAB || answer.0 == 1
     }
-    true
 }
 
 fn selects_a_break(hwnd: HWND) -> bool {

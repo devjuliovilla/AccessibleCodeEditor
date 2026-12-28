@@ -31,11 +31,15 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 use crate::announce::Announcer;
 use crate::dialogs::{self, CANCEL};
 use crate::document::{self, DecodeError, Fingerprint, Format};
-use crate::editor::{Editor, Selection, client_size};
+use crate::editor::{self, Editor, Selection, client_size};
 use crate::files::{self, Found};
 use crate::form::{self, Event, Field, Form};
-use crate::highlight::{Ack, Batch, Job, Worker};
+use crate::highlight::{Ack, Batch, Job, LANGUAGES, Worker};
 use crate::lines::{self, Edit};
+use crate::preferences::{
+    self, COLORS, Color, DEFAULT_FONT_SIZE, FONT_SIZES, Preferences, TAB_WIDTHS, THEMES,
+    TREE_SIDES, Theme,
+};
 use crate::search::{self, GoToError, Query, Step};
 use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
@@ -58,6 +62,7 @@ pub mod command {
     pub const CLOSE_FOLDER: u16 = 111;
     pub const REFRESH_FOLDER: u16 = 112;
     pub const QUICK_OPEN: u16 = 113;
+    pub const PREFERENCES: u16 = 114;
     pub const UNDO: u16 = 201;
     pub const REDO: u16 = 202;
     pub const CUT: u16 = 203;
@@ -77,8 +82,16 @@ pub mod command {
     pub const OUTDENT: u16 = 217;
     /// Solo tiene efecto dentro del diálogo Reemplazar.
     pub const REPLACE_ALL: u16 = 218;
+    /// Tab sin varias líneas seleccionadas.
+    pub const INSERT_TAB: u16 = 219;
+    pub const READ_ONLY: u16 = 220;
     pub const COLOR: u16 = 301;
     pub const TOGGLE_TREE: u16 = 302;
+    pub const WRAP: u16 = 303;
+    pub const ZOOM_IN: u16 = 304;
+    pub const ZOOM_OUT: u16 = 305;
+    pub const ZOOM_RESET: u16 = 306;
+    pub const LANGUAGE: u16 = 307;
     pub const GO_START: u16 = 401;
     pub const GO_END: u16 = 402;
     pub const REPORT: u16 = 403;
@@ -116,6 +129,17 @@ pub mod field {
     pub const LIST: u16 = 107;
     pub const OPEN: u16 = 116;
     pub const CUSTOMIZE: u16 = 117;
+    pub const FONT: u16 = 120;
+    pub const FONT_SIZE: u16 = 121;
+    pub const TAB_WIDTH: u16 = 122;
+    pub const THEME: u16 = 123;
+    pub const COLOR: u16 = 124;
+    pub const TREE_SIDE: u16 = 125;
+    pub const WRAP: u16 = 126;
+    pub const SPACES: u16 = 127;
+    pub const IGNORED: u16 = 128;
+    pub const SAVE: u16 = 129;
+    pub const EDIT_FILE: u16 = 130;
 }
 
 const EDITOR_ID: u16 = 1;
@@ -126,10 +150,13 @@ const TREE_ID: u16 = 4;
 const TREE_PERCENT: i32 = 25;
 /// Resultados que se muestran al abrir por nombre.
 const MAX_RESULTS: usize = 200;
+/// Texto y fondo de los temas propios, 0x00BBGGRR.
+const LIGHT_COLORS: (u32, u32) = (0x0000_0000, 0x00FF_FFFF);
+const DARK_COLORS: (u32, u32) = (0x00E6_E6E6, 0x001E_1E1E);
 /// Espera tras escribir antes de anunciar los resultados.
 const RESULTS_DELAY: Duration = Duration::from_millis(500);
 const WM_BATCHES: u32 = WM_APP + 1;
-const WM_CHECK_SHORTCUTS: u32 = WM_APP + 2;
+const WM_CHECK_CONFIG: u32 = WM_APP + 2;
 const TIMER_HIGHLIGHT: usize = 1;
 const TIMER_PAINT: usize = 2;
 const TIMER_STATUS: usize = 3;
@@ -177,6 +204,10 @@ struct Doc {
     color_reset: Cell<bool>,
     /// Los colores están al día y no hace falta analizarlo al volver a él.
     painted: Cell<bool>,
+    /// Nombre que decide el lenguaje si la persona lo eligió a mano.
+    chosen_language: RefCell<Option<String>>,
+    /// La persona pidió no poder modificarlo.
+    locked: Cell<bool>,
 }
 
 impl Doc {
@@ -210,6 +241,8 @@ impl Doc {
             block_edits: Cell::new(false),
             color_reset: Cell::new(true),
             painted: Cell::new(false),
+            chosen_language: RefCell::default(),
+            locked: Cell::new(false),
         }))
     }
 
@@ -226,7 +259,13 @@ impl Doc {
     }
 
     fn is_read_only(&self) -> bool {
-        self.file.borrow().as_ref().is_some_and(|f| f.read_only)
+        self.locked.get() || self.file.borrow().as_ref().is_some_and(|f| f.read_only)
+    }
+
+    /// Nombre que decide el lenguaje y los comentarios.
+    fn language_name(&self) -> Option<String> {
+        let chosen = self.chosen_language.borrow().clone();
+        chosen.or_else(|| self.file.borrow().is_some().then(|| self.name()))
     }
 
     /// Nombre y estado, para la pestaña y el lector de pantalla.
@@ -253,6 +292,8 @@ struct App {
     accelerators: Cell<HACCEL>,
     /// Contenido del archivo de atajos en uso; vacío si no existe.
     shortcuts_file: RefCell<Option<Vec<u8>>>,
+    preferences: RefCell<Preferences>,
+    preferences_file: RefCell<Option<Vec<u8>>>,
     tabs: Tabs,
     tree: Tree,
     tree_visible: Cell<bool>,
@@ -307,7 +348,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         let _ = SetFocus(Some(app.doc().editor.hwnd()));
 
         // Con la ventana ya visible: si el archivo tiene errores, se avisa.
-        let _ = PostMessageW(Some(app.hwnd), WM_CHECK_SHORTCUTS, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(Some(app.hwnd), WM_CHECK_CONFIG, WPARAM(0), LPARAM(0));
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
             if !app.translate_second_step(&message)
@@ -338,6 +379,7 @@ fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         Some((command::REOPEN, "Rea&brir el último cerrado")),
         Some((command::CLOSE_FOLDER, "C&errar carpeta")),
         None,
+        Some((command::PREFERENCES, "Pre&ferencias…")),
         Some((command::EDIT_SHORTCUTS, "&Personalizar atajos")),
         None,
         Some((command::EXIT, "&Salir\tAlt+F4")),
@@ -364,9 +406,18 @@ fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         Some((command::COMMENT, "C&omentar o descomentar")),
         Some((command::INDENT, "A&umentar sangría")),
         Some((command::OUTDENT, "R&educir sangría\tMayús+Tab")),
+        None,
+        Some((command::READ_ONLY, "Solo lect&ura")),
     ];
     const VIEW: &[MenuItem] = &[
         Some((command::COLOR, "&Colorear sintaxis")),
+        Some((command::LANGUAGE, "Elegir &lenguaje…")),
+        Some((command::WRAP, "Ajuste de lí&nea")),
+        None,
+        Some((command::ZOOM_IN, "Letra más &grande")),
+        Some((command::ZOOM_OUT, "Letra más pe&queña")),
+        Some((command::ZOOM_RESET, "&Tamaño original")),
+        None,
         Some((command::TOGGLE_TREE, "Mostrar car&peta")),
         Some((command::REFRESH_FOLDER, "&Actualizar carpeta")),
     ];
@@ -467,6 +518,11 @@ impl App {
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             });
+            let preferences = match read_config(preferences::path()) {
+                Some(content) => Preferences::parse(&config_text(&content)).0,
+                None => Preferences::default(),
+            };
+            let color_enabled = wants_color(&preferences);
             let shortcuts = Shortcuts::default();
             let menu = build_menu(&shortcuts)?;
             let accelerators = CreateAcceleratorTableW(&shortcuts.accelerators())?;
@@ -490,6 +546,7 @@ impl App {
             let _ = name_window(tree.hwnd(), "Carpeta");
             let blank = Doc::create(hwnd, &[], Format::default(), None)?;
             let blank = Rc::new(blank.ok_or_else(windows::core::Error::empty)?);
+            apply_look(&blank.editor, &preferences, None);
             tabs.insert(0, &blank.label());
             let status = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -512,6 +569,9 @@ impl App {
                 shortcuts: RefCell::new(shortcuts),
                 accelerators: Cell::new(accelerators),
                 shortcuts_file: RefCell::new(None),
+                preferences: RefCell::new(preferences),
+                // Se vuelve a leer con la ventana visible para avisar de errores.
+                preferences_file: RefCell::new(None),
                 tabs,
                 tree,
                 tree_visible: Cell::new(true),
@@ -526,7 +586,7 @@ impl App {
                 query: RefCell::default(),
                 replacement: RefCell::default(),
                 worker: OnceCell::new(),
-                color_enabled: Cell::new(!is_high_contrast()),
+                color_enabled: Cell::new(color_enabled),
                 high_contrast: Cell::new(is_high_contrast()),
                 revision: Cell::new(1),
                 ack: Cell::default(),
@@ -672,18 +732,23 @@ impl App {
             let _ = GetWindowRect(self.status, &mut rect);
             let (width, height) = client_size(self.hwnd);
             let height = (height - (rect.bottom - rect.top)).max(0);
-            let left = if self.has_tree() {
+            let tree = if self.has_tree() {
                 width * TREE_PERCENT / 100
             } else {
                 0
             };
-            let _ = MoveWindow(self.tree.hwnd(), 0, 0, left, height, true);
-            let _ = MoveWindow(self.tabs.hwnd(), left, 0, width - left, top, true);
+            let (left, tree_left) = if self.preferences.borrow().tree_on_right {
+                (0, width - tree)
+            } else {
+                (tree, 0)
+            };
+            let _ = MoveWindow(self.tree.hwnd(), tree_left, 0, tree, height, true);
+            let _ = MoveWindow(self.tabs.hwnd(), left, 0, width - tree, top, true);
             let _ = MoveWindow(
                 self.doc().editor.hwnd(),
                 left,
                 top,
-                width - left,
+                width - tree,
                 (height - top).max(0),
                 true,
             );
@@ -724,7 +789,10 @@ impl App {
 
     fn new_doc(&self, text: &[u16], format: Format, file: Option<FileInfo>) -> Option<Rc<Doc>> {
         match Doc::create(self.hwnd, text, format, file) {
-            Ok(Some(doc)) => Some(Rc::new(doc)),
+            Ok(Some(doc)) => {
+                apply_look(&doc.editor, &self.preferences.borrow(), None);
+                Some(Rc::new(doc))
+            }
             Ok(None) => {
                 self.error(
                     "No se abrió el archivo para no dañarlo.",
@@ -749,6 +817,17 @@ impl App {
 
     /// Pone un documento en el lugar de otro, que se cierra.
     fn replace(&self, old: &Rc<Doc>, new: Rc<Doc>) {
+        // Al recargar se conserva lo que la persona eligió para el archivo.
+        let same_file = match (&*old.file.borrow(), &*new.file.borrow()) {
+            (Some(a), Some(b)) => a.path == b.path,
+            _ => false,
+        };
+        if same_file {
+            new.chosen_language
+                .replace(old.chosen_language.borrow().clone());
+            new.locked.set(old.locked.get());
+            new.editor.set_read_only(new.is_read_only());
+        }
         let index = self.index_of(old);
         self.docs.borrow_mut()[index] = new;
         self.activate(index);
@@ -1154,7 +1233,7 @@ impl App {
             self.tree.refresh();
         }
         self.announce(&format!("Guardado {}", self.display_name()));
-        self.request_shortcuts_check();
+        self.request_config_check();
         true
     }
 
@@ -1451,6 +1530,35 @@ impl App {
             .map_err(|e| format!("No se pudo cambiar el texto. {}", e.message()))
     }
 
+    /// La sangría que ya usa el documento o, si no tiene, la preferida.
+    fn indent_unit(&self, text: &[u16]) -> Vec<u16> {
+        lines::indent_unit(text).unwrap_or_else(|| {
+            let preferences = self.preferences.borrow();
+            if preferences.spaces {
+                vec![u16::from(b' '); preferences.tab_width as usize]
+            } else {
+                vec![u16::from(b'\t')]
+            }
+        })
+    }
+
+    /// Devuelve `false` si el control debe insertar su propio tabulador, que
+    /// así se deshace junto con lo escrito alrededor.
+    fn insert_tab(&self) -> bool {
+        if self.is_read_only() {
+            return true;
+        }
+        let editor = &self.doc().editor;
+        let start = editor.selection().start;
+        let unit = self.indent_unit(&editor.text());
+        if unit.first() == Some(&u16::from(b'\t')) {
+            return false;
+        }
+        let column = start - editor.line_start(start).min(start);
+        editor.insert(&lines::tab_text(&unit, column));
+        true
+    }
+
     fn edit_lines(&self, id: u16) {
         let text = self.doc().editor.text();
         let selection = self.doc().editor.selection();
@@ -1474,15 +1582,17 @@ impl App {
             command::DUPLICATE => (Some(lines::duplicate(&text, selection)), ""),
             command::DELETE_LINE => (lines::delete(&text, selection), "No hay nada que eliminar"),
             command::INDENT => (
-                lines::indent(&text, selection),
+                lines::indent(&text, selection, &self.indent_unit(&text)),
                 "No hay texto al que dar sangría",
             ),
             command::OUTDENT => (
-                lines::outdent(&text, selection),
+                lines::outdent(&text, selection, &self.indent_unit(&text)),
                 "No hay sangría que quitar",
             ),
             _ => {
-                let Some(token) = lines::comment_token(&self.display_name()) else {
+                let Some(token) =
+                    lines::comment_token(&self.doc().language_name().unwrap_or_default())
+                else {
                     self.announce("Este tipo de archivo no tiene comentarios de línea");
                     return;
                 };
@@ -1657,8 +1767,9 @@ impl App {
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = channel();
         let stop = cancelled.clone();
+        let ignored = self.preferences.borrow().ignored.clone();
         let walker = std::thread::Builder::new().spawn(move || {
-            let _ = sender.send(files::walk(&root, &stop));
+            let _ = sender.send(files::walk(&root, &ignored, &stop));
         });
         if let Err(e) = walker {
             self.error("No se pudo recorrer la carpeta.", &e.to_string());
@@ -1802,26 +1913,224 @@ impl App {
         }
     }
 
-    fn request_shortcuts_check(&self) {
+    /// Vuelve a leer los archivos de configuración que hayan cambiado.
+    fn check_config(&self) {
+        if !self.busy.get() {
+            self.check_preferences();
+            self.check_shortcuts();
+        }
+    }
+
+    fn check_preferences(&self) {
+        let content = read_config(preferences::path());
+        if *self.preferences_file.borrow() == content {
+            return;
+        }
+        let (preferences, problems) = match &content {
+            None => (Preferences::default(), Vec::new()),
+            Some(content) => Preferences::parse(&config_text(content)),
+        };
+        *self.preferences_file.borrow_mut() = content;
+        self.use_preferences(preferences);
+        if !problems.is_empty() {
+            let label = "Se usan los valores por defecto. &Errores:";
+            self.show_list("Errores en las preferencias", label, &problems, &[]);
+        }
+    }
+
+    fn use_preferences(&self, preferences: Preferences) {
+        if *self.preferences.borrow() == preferences {
+            return;
+        }
+        let before = self.preferences.replace(preferences.clone());
+        for doc in self.docs.borrow().iter() {
+            apply_look(&doc.editor, &preferences, Some(&before));
+        }
+        self.layout();
+        // Cambiar la letra no debe volver a colorear todo.
+        if (before.theme, before.color) != (preferences.theme, preferences.color) {
+            self.color_enabled.set(wants_color(&preferences));
+            self.recolor_all();
+        }
+    }
+
+    /// Cambia las preferencias, las aplica y las guarda.
+    fn change_preferences(&self, change: impl FnOnce(&mut Preferences)) {
+        let mut preferences = self.preferences.borrow().clone();
+        change(&mut preferences);
+        self.use_preferences(preferences.clone());
+        let save = || -> std::result::Result<(), String> {
+            let path = preferences::path().ok_or("No se encontró la carpeta de configuración.")?;
+            let current = read_config(Some(path.clone()));
+            let json = preferences.to_json(current.as_deref().map(config_text).as_deref())?;
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder).map_err(|e| describe(folder, &e))?;
+            }
+            storage::save(&path, json.as_bytes()).map_err(|e| describe(&path, &e))?;
+            // Lo que se acaba de escribir ya está aplicado.
+            *self.preferences_file.borrow_mut() = Some(json.into_bytes());
+            Ok(())
+        };
+        if let Err(reason) = save() {
+            self.error(
+                "El cambio se aplicó, pero no se pudo guardar para la próxima vez.",
+                &reason,
+            );
+        }
+    }
+
+    fn show_preferences(&self) {
+        let now = self.preferences.borrow().clone();
+        let mut fonts = editor::fixed_fonts();
+        if !fonts.contains(&now.font) {
+            fonts.insert(0, now.font.clone());
+        }
+        let font = fonts.iter().position(|f| *f == now.font).unwrap_or(0);
+        let (themes, theme) = choices(THEMES, &now.theme);
+        let (colors, color) = choices(COLORS, &now.color);
+        let (sides, side) = choices(TREE_SIDES, &now.tree_on_right);
+        let edit_file = Cell::new(false);
+        let chosen: RefCell<Option<Preferences>> = RefCell::default();
+        let on_button = |form: &Form, button| {
+            if button == field::EDIT_FILE {
+                edit_file.set(true);
+                return true;
+            }
+            let number = |id, range: std::ops::RangeInclusive<u32>| {
+                let text = String::from_utf16_lossy(&form.text(id));
+                let value = text.trim().parse::<u32>().ok();
+                value.filter(|n| range.contains(n))
+            };
+            let Some(font_size) = number(field::FONT_SIZE, FONT_SIZES) else {
+                form.reject(field::FONT_SIZE, "El tamaño debe ser un número de 6 a 72.");
+                return false;
+            };
+            let Some(tab_width) = number(field::TAB_WIDTH, TAB_WIDTHS) else {
+                let reason = "El ancho del tabulador debe ser un número de 1 a 16.";
+                form.reject(field::TAB_WIDTH, reason);
+                return false;
+            };
+            let ignored = String::from_utf16_lossy(&form.text(field::IGNORED));
+            let names = ignored.split(',').map(str::trim).filter(|n| !n.is_empty());
+            *chosen.borrow_mut() = Some(Preferences {
+                font: fonts[form.choice(field::FONT)].clone(),
+                font_size,
+                tab_width,
+                spaces: form.is_checked(field::SPACES),
+                wrap: form.is_checked(field::WRAP),
+                theme: THEMES[form.choice(field::THEME)].0,
+                color: COLORS[form.choice(field::COLOR)].0,
+                tree_on_right: TREE_SIDES[form.choice(field::TREE_SIDE)].0,
+                ignored: names.map(str::to_owned).collect(),
+            });
+            true
+        };
+        let (size, tab) = (now.font_size.to_string(), now.tab_width.to_string());
+        let ignored = now.ignored.join(", ");
+        self.show_form(
+            "Preferencias",
+            &[
+                Field::Choice("&Letra:", field::FONT, &fonts, font),
+                Field::Text("&Tamaño, de 6 a 72:", field::FONT_SIZE, &size),
+                Field::Text("&Ancho del tabulador:", field::TAB_WIDTH, &tab),
+                Field::Choice("T&ema:", field::THEME, &themes, theme),
+                Field::Choice("Colo&r de sintaxis:", field::COLOR, &colors, color),
+                Field::Choice("Árbol de la car&peta:", field::TREE_SIDE, &sides, side),
+                Field::Text("Carpetas &ignoradas:", field::IGNORED, &ignored),
+                Field::Check(
+                    "Aj&ustar las líneas al ancho de la ventana",
+                    field::WRAP,
+                    now.wrap,
+                ),
+                Field::Check(
+                    "Sangrar con espacios los archivos que aún no tienen &sangría",
+                    field::SPACES,
+                    now.spaces,
+                ),
+            ],
+            &[
+                (field::SAVE, "&Guardar"),
+                (field::EDIT_FILE, "Editar el &JSON"),
+            ],
+            &on_button,
+        );
+        if edit_file.get() {
+            // Garantiza que el archivo exista y esté completo.
+            self.change_preferences(|_| {});
+            if let Some(path) = preferences::path() {
+                self.load(&path);
+            }
+        }
+        let chosen = chosen.take();
+        if let Some(preferences) = chosen {
+            self.change_preferences(|p| *p = preferences);
+            self.announce_later("Preferencias guardadas");
+        }
+    }
+
+    fn zoom(&self, id: u16) {
+        let now = self.preferences.borrow().font_size;
+        let size = match id {
+            command::ZOOM_IN => now + 1,
+            command::ZOOM_OUT => now - 1,
+            _ => DEFAULT_FONT_SIZE,
+        };
+        if FONT_SIZES.contains(&size) {
+            self.change_preferences(|p| p.font_size = size);
+            self.announce(&format!("Letra de {size} puntos"));
+        } else {
+            self.announce("No se puede cambiar más el tamaño");
+        }
+    }
+
+    fn choose_language(&self) {
+        let names: Vec<String> = LANGUAGES.iter().map(|l| l.0.to_owned()).collect();
+        let Some(index) = self.pick("Elegir lenguaje", "&Lenguajes:", &names) else {
+            return;
+        };
+        let (label, extension) = LANGUAGES[index];
+        let doc = self.doc();
+        *doc.chosen_language.borrow_mut() = Some(format!("x.{extension}"));
+        doc.color_reset.set(true);
+        doc.painted.set(false);
+        self.next_revision();
+        if self.color_enabled.get() {
+            self.request_highlight();
+        }
+        self.announce_later(&format!("Lenguaje {label}"));
+    }
+
+    fn toggle_read_only(&self) {
+        let doc = self.doc();
+        if doc.file.borrow().as_ref().is_some_and(|f| f.read_only) {
+            self.announce("Windows no permite modificar este archivo");
+            return;
+        }
+        doc.locked.set(!doc.locked.get());
+        doc.editor.set_read_only(doc.locked.get());
+        self.refresh_title();
+        self.refresh_status();
+        self.announce(if doc.locked.get() {
+            "Solo lectura activado"
+        } else {
+            "Solo lectura desactivado"
+        });
+    }
+
+    fn request_config_check(&self) {
         // SAFETY: ventana propia.
-        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CHECK_SHORTCUTS, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CHECK_CONFIG, WPARAM(0), LPARAM(0)) };
     }
 
     /// Vuelve a leer el archivo de atajos si su contenido cambió.
     fn check_shortcuts(&self) {
-        if self.busy.get() {
-            return;
-        }
-        let content = shortcuts::path().and_then(|path| std::fs::read(path).ok());
+        let content = read_config(shortcuts::path());
         if *self.shortcuts_file.borrow() == content {
             return;
         }
         let (shortcuts, problems) = match &content {
             None => (Shortcuts::default(), Vec::new()),
-            Some(bytes) => {
-                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
-                Shortcuts::parse(&String::from_utf8_lossy(bytes))
-            }
+            Some(content) => Shortcuts::parse(&config_text(content)),
         };
         *self.shortcuts_file.borrow_mut() = content;
         if let Err(e) = self.use_shortcuts(shortcuts) {
@@ -1861,6 +2170,40 @@ impl App {
         if self.show_list("Atajos de teclado", "&Atajos:", &list, &customize) {
             self.edit_shortcuts();
         }
+    }
+
+    /// Elige un elemento de una lista. Devuelve su posición.
+    fn pick(&self, title: &str, label: &str, items: &[String]) -> Option<usize> {
+        let filled = Cell::new(false);
+        let chosen = Cell::new(None);
+        let on_event = |form: &Form, event| match event {
+            Event::Tick if !filled.replace(true) => {
+                form.set_list(field::LIST, items.iter().map(String::as_str));
+                false
+            }
+            Event::Button(_) => {
+                chosen.set(form.chosen(field::LIST));
+                true
+            }
+            _ => false,
+        };
+        let shown = self.modal(|| {
+            let fields = [Field::List(label, field::LIST)];
+            let buttons = [(field::OPEN, "&Elegir")];
+            form::show_with(
+                self.hwnd,
+                title,
+                &fields,
+                &buttons,
+                "Cancelar",
+                &[],
+                &on_event,
+            )
+        });
+        if let Err(e) = shown {
+            self.error("No se pudo mostrar la lista.", &e.message());
+        }
+        chosen.get()
     }
 
     /// Muestra textos en una lista que se recorre con las flechas, porque un
@@ -1927,14 +2270,7 @@ impl App {
 
     fn request_highlight(&self) {
         self.kill_timer(TIMER_HIGHLIGHT);
-        let Some(file_name) = self
-            .doc()
-            .file
-            .borrow()
-            .as_ref()
-            .and_then(|f| f.path.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
+        let Some(file_name) = self.doc().language_name() else {
             return;
         };
         if !self.color_enabled.get() || self.doc().editor.len() > MAX_COLORED_UNITS {
@@ -1969,7 +2305,8 @@ impl App {
                 reset: self.doc().color_reset.replace(false),
                 ack: self.ack.get(),
                 // SAFETY: consulta sin efectos.
-                background: unsafe { GetSysColor(COLOR_WINDOW) },
+                background: colors_of(&self.preferences.borrow())
+                    .map_or_else(|| unsafe { GetSysColor(COLOR_WINDOW) }, |c| c.1),
             });
         }
     }
@@ -2051,6 +2388,15 @@ impl App {
         }
     }
 
+    /// Vuelve a colorear cuando los controles han perdido sus colores.
+    fn recolor_all(&self) {
+        self.painting.take();
+        for doc in self.docs.borrow().iter() {
+            doc.color_reset.set(true);
+        }
+        self.refresh_colors();
+    }
+
     fn refresh_colors(&self) {
         self.next_revision();
         self.docs.borrow().iter().for_each(|d| d.painted.set(false));
@@ -2084,6 +2430,18 @@ impl App {
             }
             command::FOCUS_EDITOR => self.focus_editor(),
             command::OPEN_FOLDER => self.open_folder(),
+            command::PREFERENCES => self.show_preferences(),
+            command::ZOOM_IN | command::ZOOM_OUT | command::ZOOM_RESET => self.zoom(id),
+            command::LANGUAGE => self.choose_language(),
+            command::READ_ONLY => self.toggle_read_only(),
+            command::WRAP => {
+                self.change_preferences(|p| p.wrap = !p.wrap);
+                self.announce(if self.preferences.borrow().wrap {
+                    "Ajuste de línea activado"
+                } else {
+                    "Ajuste de línea desactivado"
+                });
+            }
             command::CLOSE_FOLDER
             | command::REFRESH_FOLDER
             | command::QUICK_OPEN
@@ -2129,8 +2487,12 @@ impl App {
                 end: self.doc().editor.len(),
             }),
             command::COLOR => {
-                self.color_enabled.set(!self.color_enabled.get());
-                self.refresh_colors();
+                let color = if self.color_enabled.get() {
+                    Color::Never
+                } else {
+                    Color::Always
+                };
+                self.change_preferences(|p| p.color = color);
                 self.announce(if self.color_enabled.get() {
                     "Color activado"
                 } else {
@@ -2178,6 +2540,14 @@ impl App {
         };
         // SAFETY: menú de la ventana propia.
         unsafe { CheckMenuItem(self.menu.get(), u32::from(command::COLOR), check.0) };
+        for (id, on) in [
+            (command::WRAP, self.preferences.borrow().wrap),
+            (command::READ_ONLY, self.is_read_only()),
+        ] {
+            let check = if on { MF_CHECKED } else { MF_UNCHECKED };
+            // SAFETY: menú de la ventana propia.
+            unsafe { CheckMenuItem(self.menu.get(), u32::from(id), check.0) };
+        }
         let has_folder = self.tree.root().is_some();
         for id in [
             command::CLOSE_FOLDER,
@@ -2207,6 +2577,9 @@ impl App {
                     }
                 } else {
                     self.from_menu.set(code == 0);
+                    if id == command::INSERT_TAB {
+                        return Some(LRESULT(isize::from(self.insert_tab())));
+                    }
                     self.command(id);
                     self.from_menu.set(false);
                 }
@@ -2256,11 +2629,11 @@ impl App {
                 _ => return None,
             },
             WM_BATCHES => self.receive_batches(),
-            WM_CHECK_SHORTCUTS => self.check_shortcuts(),
+            WM_CHECK_CONFIG => self.check_config(),
             WM_ACTIVATE => {
                 // Al volver a la ventana, por si se cambiaron los atajos fuera.
                 if wparam.0 as u32 & 0xFFFF != WA_INACTIVE {
-                    self.request_shortcuts_check();
+                    self.request_config_check();
                 } else {
                     self.cancel_second_step(true);
                     // SAFETY: consulta sin efectos.
@@ -2298,8 +2671,12 @@ impl App {
             WM_SETTINGCHANGE => {
                 let high_contrast = is_high_contrast();
                 if self.high_contrast.replace(high_contrast) != high_contrast {
-                    self.color_enabled.set(!high_contrast);
-                    self.refresh_colors();
+                    let preferences = self.preferences.borrow().clone();
+                    self.color_enabled.set(wants_color(&preferences));
+                    for doc in self.docs.borrow().iter() {
+                        apply_look(&doc.editor, &preferences, None);
+                    }
+                    self.recolor_all();
                 }
                 return None;
             }
@@ -2323,6 +2700,59 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+fn read_config(path: Option<PathBuf>) -> Option<Vec<u8>> {
+    std::fs::read(path?).ok()
+}
+
+fn config_text(content: &[u8]) -> String {
+    let content = content.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(content);
+    String::from_utf8_lossy(content).into_owned()
+}
+
+fn wants_color(preferences: &Preferences) -> bool {
+    match preferences.color {
+        Color::Automatic => !is_high_contrast(),
+        Color::Always => true,
+        Color::Never => false,
+    }
+}
+
+/// Texto y fondo del tema elegido. En alto contraste siempre manda Windows.
+fn colors_of(preferences: &Preferences) -> Option<(u32, u32)> {
+    match preferences.theme {
+        _ if is_high_contrast() => None,
+        Theme::System => None,
+        Theme::Light => Some(LIGHT_COLORS),
+        Theme::Dark => Some(DARK_COLORS),
+    }
+}
+
+/// Aplica al control lo que haya cambiado desde `before`.
+fn apply_look(editor: &Editor, now: &Preferences, before: Option<&Preferences>) {
+    if before.is_none_or(|b| b.font != now.font) {
+        editor.set_font_name(&now.font);
+    }
+    if before.is_none_or(|b| b.font_size != now.font_size) {
+        editor.set_font_size(now.font_size);
+    }
+    if before.is_none_or(|b| (b.tab_width, &b.font) != (now.tab_width, &now.font)) {
+        editor.set_tab_width(now.tab_width, &now.font);
+    }
+    if before.is_none_or(|b| b.wrap != now.wrap) {
+        editor.set_wrap(now.wrap);
+    }
+    if before.is_none_or(|b| b.theme != now.theme) {
+        editor.set_colors(colors_of(now));
+    }
+}
+
+/// Textos de unas opciones y posición de la actual.
+fn choices<T: PartialEq>(options: &[(T, &str, &str)], now: &T) -> (Vec<String>, usize) {
+    let labels = options.iter().map(|o| o.2.to_owned()).collect();
+    let current = options.iter().position(|o| o.0 == *now);
+    (labels, current.unwrap_or(0))
 }
 
 /// Compara la identidad real, sin importar mayúsculas ni rutas relativas.

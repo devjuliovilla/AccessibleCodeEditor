@@ -5,6 +5,7 @@
 //! edición se analiza desde la primera línea cambiada hasta que el estado
 //! vuelve a coincidir con el anterior.
 
+use std::cell::OnceCell;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -13,9 +14,82 @@ use std::sync::{Arc, Mutex};
 use syntect::highlighting::{
     Color, HighlightState, Highlighter, RangedHighlightIterator, Theme, ThemeSet,
 };
-use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
+use syntect::parsing::{
+    ParseState, ScopeStack, SyntaxDefinition, SyntaxReference, SyntaxSet, SyntaxSetBuilder,
+};
 
 use crate::document::CR;
+
+const POWERSHELL: &str = include_str!("../syntaxes/PowerShell.sublime-syntax");
+
+/// Lenguajes que se pueden elegir a mano y extensión que los representa.
+pub const LANGUAGES: &[(&str, &str)] = &[
+    ("Texto plano", "txt"),
+    ("Archivo por lotes", "bat"),
+    ("Bash", "sh"),
+    ("C", "c"),
+    ("C#", "cs"),
+    ("C++", "cpp"),
+    ("CSS", "css"),
+    ("Dockerfile", "dockerfile"),
+    ("Go", "go"),
+    ("HTML", "html"),
+    ("INI", "ini"),
+    ("Java", "java"),
+    ("JavaScript", "js"),
+    ("JSON", "json"),
+    ("JSX", "jsx"),
+    ("Markdown", "md"),
+    ("PHP", "php"),
+    ("PowerShell", "ps1"),
+    ("Python", "py"),
+    ("Ruby", "rb"),
+    ("Rust", "rs"),
+    ("SCSS", "scss"),
+    ("SQL", "sql"),
+    ("TOML", "toml"),
+    ("TSX", "tsx"),
+    ("TypeScript", "ts"),
+    ("Vue", "vue"),
+    ("XML", "xml"),
+    ("YAML", "yml"),
+];
+
+/// Extensiones sin gramática propia y la más parecida que sí la tiene.
+fn alias(extension: &str) -> &str {
+    match extension {
+        "jsx" | "mjs" | "cjs" => "tsx",
+        "mts" | "cts" => "ts",
+        "jsonc" => "json",
+        "csproj" | "vbproj" | "fsproj" | "props" | "targets" | "config" | "slnx" | "resx"
+        | "nuspec" | "manifest" => "xml",
+        // El código C# incluido en la página queda como texto.
+        "cshtml" | "razor" => "html",
+        other => other,
+    }
+}
+
+/// Nombre que se muestra y se anuncia.
+fn language_name(syntax: &str, file_name: &str) -> String {
+    let extension = extension_of(file_name);
+    match (syntax, extension.as_str()) {
+        ("Plain Text", _) => "Texto plano",
+        (_, "jsx") => "JSX",
+        (_, "mjs" | "cjs") => "JavaScript",
+        (_, "cshtml" | "razor") => "Razor como HTML",
+        ("TypeScriptReact", _) => "TSX",
+        ("Bourne Again Shell (bash)", _) => "Bash",
+        ("Batch File", _) => "Archivo por lotes",
+        ("Vue Component", _) => "Vue",
+        (name, _) => name,
+    }
+    .to_owned()
+}
+
+fn extension_of(file_name: &str) -> String {
+    let extension = file_name.rsplit('.').next().unwrap_or(file_name);
+    extension.to_lowercase()
+}
 
 const LINES_PER_BATCH: usize = 200;
 /// Una línea mayor se deja sin color para no bloquear el analizador.
@@ -86,6 +160,8 @@ struct Cache {
 
 pub struct Engine {
     syntaxes: SyntaxSet,
+    /// Solo se carga al abrir un archivo de PowerShell.
+    powershell: OnceCell<SyntaxSet>,
     light: Theme,
     dark: Theme,
     cache: Option<Cache>,
@@ -96,7 +172,8 @@ impl Default for Engine {
         let mut themes = ThemeSet::load_defaults().themes;
         let mut theme = |name| themes.remove(name).unwrap_or_default();
         Self {
-            syntaxes: SyntaxSet::load_defaults_newlines(),
+            syntaxes: two_face::syntax::extra_newlines(),
+            powershell: OnceCell::new(),
             light: theme(LIGHT_THEME),
             dark: theme(DARK_THEME),
             cache: None,
@@ -104,18 +181,30 @@ impl Default for Engine {
     }
 }
 
+/// Gramática propia: el paquete no trae una que funcione sin código en C.
+fn load_powershell() -> SyntaxSet {
+    let mut builder = SyntaxSetBuilder::new();
+    if let Ok(syntax) = SyntaxDefinition::load_from_str(POWERSHELL, true, None) {
+        builder.add(syntax);
+    }
+    builder.build()
+}
+
 impl Engine {
-    fn find_syntax(&self, file_name: &str, first_line: &str) -> &SyntaxReference {
-        let extension = file_name.rsplit('.').next().unwrap_or(file_name);
-        self.syntaxes
-            .find_syntax_by_extension(file_name)
-            .or_else(|| self.syntaxes.find_syntax_by_extension(extension))
-            .or_else(|| {
-                let lower = extension.to_lowercase();
-                self.syntaxes.find_syntax_by_extension(&lower)
-            })
+    fn find_syntax(&self, file_name: &str, first_line: &str) -> (&SyntaxSet, &SyntaxReference) {
+        let extension = extension_of(file_name);
+        if matches!(extension.as_str(), "ps1" | "psm1" | "psd1") {
+            let set = self.powershell.get_or_init(load_powershell);
+            if let Some(syntax) = set.find_syntax_by_extension("ps1") {
+                return (set, syntax);
+            }
+        }
+        let find = |name: &str| self.syntaxes.find_syntax_by_extension(name);
+        let syntax = find(file_name)
+            .or_else(|| find(alias(&extension)))
             .or_else(|| self.syntaxes.find_syntax_by_first_line(first_line))
-            .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text())
+            .unwrap_or_else(|| self.syntaxes.find_syntax_plain_text());
+        (&self.syntaxes, syntax)
     }
 
     /// Analiza lo necesario y entrega lotes en orden. El último lleva `done`.
@@ -129,12 +218,8 @@ impl Engine {
         let cached = self.cache.take();
         let lines: Vec<&[u16]> = job.text.split_inclusive(|&u| u == CR).collect();
         let first_line = String::from_utf16_lossy(lines.first().copied().unwrap_or(&[]));
-        let syntax = self.find_syntax(&job.file_name, &first_line);
-        let language = if syntax.name == "Plain Text" {
-            "Texto plano".to_owned()
-        } else {
-            syntax.name.clone()
-        };
+        let (syntaxes, syntax) = self.find_syntax(&job.file_name, &first_line);
+        let language = language_name(&syntax.name, &job.file_name);
         let theme = if luminance(job.background) < 0.18 {
             &self.dark
         } else {
@@ -202,7 +287,7 @@ impl Engine {
                     &buffer,
                     offset,
                     offset + units.len(),
-                    &self.syntaxes,
+                    syntaxes,
                     &highlighter,
                     palette,
                     &mut spans,
@@ -521,6 +606,84 @@ mod tests {
             &run(&mut Engine::default(), &job(1, text, name, Ack::default())),
         );
         colors
+    }
+
+    #[test]
+    fn target_languages_are_colored() {
+        let page = "<p class=\"a\">x</p>";
+        let xml = "<a b=\"c\">d</a>";
+        for (name, source, language) in [
+            ("a.sql", "SELECT a FROM b WHERE c = 'x' -- d", "SQL"),
+            ("a.js", "const x = 'a'; // b", "JavaScript"),
+            ("a.jsx", "const x = <div a=\"b\">c</div>;", "JSX"),
+            (
+                "a.ts",
+                "interface A { x: number } const y: string = 'a';",
+                "TypeScript",
+            ),
+            (
+                "a.TSX",
+                "const x: string = 'a'; const d = <p a=\"b\">c</p>;",
+                "TSX",
+            ),
+            ("a.html", page, "HTML"),
+            ("a.cshtml", page, "Razor como HTML"),
+            ("a.css", ".a { color: #fff; /* c */ }", "CSS"),
+            ("a.xml", xml, "XML"),
+            ("a.csproj", xml, "XML"),
+            ("a.yml", "a: \"x\" # c", "YAML"),
+            ("a.md", "# T\r**b** `c`", "Markdown"),
+            ("a.py", "def f(x): return 'a'  # c", "Python"),
+            ("a.toml", "[a]\rb = \"c\" # d", "TOML"),
+            ("Dockerfile", "FROM a", "Dockerfile"),
+            (".gitignore", "# c\r*.x", "Git Ignore"),
+            ("a.jsonc", "{ \"a\": 1 } // c", "JSON"),
+        ] {
+            let batches = run(
+                &mut Engine::default(),
+                &job(1, source, name, Ack::default()),
+            );
+            assert_eq!(batches.last().unwrap().language, language, "{name}");
+            assert!(batches.iter().any(|b| !b.spans.is_empty()), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_language_in_the_list_exists() {
+        let engine = Engine::default();
+        for (label, extension) in LANGUAGES {
+            let name = format!("x.{extension}");
+            let found = language_name(&engine.find_syntax(&name, "").1.name, &name);
+            assert_eq!(found, *label);
+        }
+    }
+
+    #[test]
+    fn powershell_grammar() {
+        let source = "<# a\rb #>\rfunction Get-Uno($x) { if ($x -eq 1) { \"v $x `\" \" } }\r\
+                      $y = @\"\rtexto # no\r\"@\rGet-Item 'a' # fin";
+        let batches = run(
+            &mut Engine::default(),
+            &job(1, source, "a.ps1", Ack::default()),
+        );
+        assert_eq!(batches.last().unwrap().language, "PowerShell");
+        let units: Vec<u16> = source.encode_utf16().collect();
+        let color = |text: &str| {
+            let at = String::from_utf16(&units).unwrap().find(text).unwrap();
+            let mut spans = batches.iter().flat_map(|b| &b.spans);
+            spans
+                .find(|s| (s.start..s.end).contains(&at))
+                .map(|s| s.color)
+        };
+        // El comentario de bloque sigue en la segunda línea.
+        assert_eq!(color("b #>"), color("# fin"));
+        assert!(color("# fin").is_some());
+        // Una almohadilla dentro de un texto no es un comentario.
+        assert_eq!(color("texto"), color("# no"));
+        assert_ne!(color("# no"), color("# fin"));
+        // La cadena termina y lo que sigue recupera su color.
+        assert_eq!(color("Get-Uno"), color("Get-Item"));
+        assert_ne!(color("function"), color("Get-Uno"));
     }
 
     #[test]
