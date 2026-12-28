@@ -135,3 +135,21 @@ Se añadió serde_json 1.0.157, con licencia MIT o Apache-2.0, para leer el JSON
 ## Desplazar sin mover el cursor
 
 Ctrl+flecha arriba y Ctrl+flecha abajo solo desplazan la vista. Con su configuración por defecto, NVDA deja pasar esas teclas y vuelve a leer la línea del cursor. Si en NVDA se elige otro estilo de párrafo, esas teclas las usa NVDA.
+
+## Pestañas
+
+Cada documento tiene su propio control RichEdit y solo se muestra el activo. Así conserva cursor, selección, vista e historial de deshacer sin copiar nada. Todos los controles se crean en el hilo de interfaz.
+
+La barra es el control de pestañas de Windows. El nombre accesible de cada editor incluye el del archivo, para que el lector lo diga al cambiar de pestaña. Ese nombre solo se actualiza al activar el documento, no al escribir.
+
+El motor de color recuerda un solo documento. Al volver a una pestaña ya coloreada no se analiza otra vez; la primera edición posterior la analiza completa.
+
+Recargar un archivo crea un documento nuevo en la misma pestaña. Si la lectura falla, el anterior queda intacto.
+
+### Mediciones con pestañas
+
+Medido el 28 de diciembre de 2026, en caliente. La ventana vacía usa 17,4 MiB de working set y 2,5 privados.
+
+Con archivos de 10 KiB coloreados, una pestaña usa 30,2 MiB de working set, cinco usan 30,8 y veinte usan 34,1.
+
+El arranque pasó de 43 a unos 74 ms de mediana. Sigue muy por debajo del objetivo de 1 segundo.

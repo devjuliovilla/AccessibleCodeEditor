@@ -26,7 +26,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_MENU, VK_RETURN, VK_SHIFT,
+    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_MENU, VK_RETURN,
+    VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -46,12 +47,49 @@ struct App {
 }
 
 impl App {
-    fn launch(path: Option<&Path>) -> Self {
-        // Una carpeta que no existe: atajos por defecto, nunca los reales.
-        Self::launch_with(path, &std::env::temp_dir().join("ace-sin-configuracion"))
+    /// Abre varios archivos, cada uno en su pestaña.
+    fn start_many(files: &[&TempFile]) -> Self {
+        let paths: Vec<&Path> = files.iter().map(|f| f.0.as_path()).collect();
+        let app = Self::launch_with(&paths, &std::env::temp_dir().join("ace-sin-configuracion"));
+        app.wait_window();
+        app
     }
 
-    fn launch_with(path: Option<&Path>, config: &Path) -> Self {
+    /// Nombres de las pestañas, leídos como lo haría un lector de pantalla.
+    fn tab_names(&self) -> Vec<String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let bar = automation.ElementFromHandle(self.tab_bar()).unwrap();
+            assert_eq!(string(&bar.CurrentName().unwrap()), "Documentos abiertos");
+            let tabs = automation
+                .CreatePropertyCondition(
+                    UIA_ControlTypePropertyId,
+                    &UIA_TabItemControlTypeId.0.into(),
+                )
+                .unwrap();
+            let items = bar.FindAll(TreeScope_Children, &tabs).unwrap();
+            (0..items.Length().unwrap())
+                .map(|i| string(&items.GetElement(i).unwrap().CurrentName().unwrap()))
+                .collect()
+        }
+    }
+
+    fn tab_bar(&self) -> HWND {
+        let parent = Some(self.window.get());
+        unsafe { FindWindowExW(parent, None, w!("SysTabControl32"), None) }.unwrap()
+    }
+
+    fn launch(path: Option<&Path>) -> Self {
+        // Una carpeta que no existe: atajos por defecto, nunca los reales.
+        Self::launch_with(
+            path.as_slice(),
+            &std::env::temp_dir().join("ace-sin-configuracion"),
+        )
+    }
+
+    fn launch_with(paths: &[&Path], config: &Path) -> Self {
         // Cada prueba corre en su hilo, que se une a su propio escritorio.
         let name = format!(
             "ace-{}-{:?}",
@@ -72,7 +110,10 @@ impl App {
         .unwrap();
         let _ = unsafe { SetThreadDesktop(desktop) };
         let exe = env!("CARGO_BIN_EXE_accessible-code-editor");
-        let argument = path.map_or(String::new(), |p| format!(" \"{}\"", p.display()));
+        let argument: String = paths
+            .iter()
+            .map(|p| format!(" \"{}\"", p.display()))
+            .collect();
         let mut line: Vec<u16> = format!("\"{exe}\"{argument}\0").encode_utf16().collect();
         let mut desktop_name: Vec<u16> = format!("{name}\0").encode_utf16().collect();
         let startup = STARTUPINFOW {
@@ -198,7 +239,18 @@ impl App {
     }
 
     fn editor(&self) -> HWND {
-        unsafe { FindWindowExW(Some(self.window.get()), None, w!("RICHEDIT50W"), None) }.unwrap()
+        // Hay un control por pestaña y solo se ve el activo.
+        self.wait_for("editor visible", || {
+            let mut last = None;
+            loop {
+                let parent = Some(self.window.get());
+                let next = unsafe { FindWindowExW(parent, last, w!("RICHEDIT50W"), None) }.ok()?;
+                if unsafe { GetWindowLongW(next, GWL_STYLE) } as u32 & WS_VISIBLE.0 != 0 {
+                    return Some(next);
+                }
+                last = Some(next);
+            }
+        })
     }
 
     fn command(&self, id: u16) {
@@ -250,6 +302,11 @@ impl App {
 
     /// Modelo de texto a través de otro proceso, igual que NVDA.
     fn text_model(&self) -> ITextDocument {
+        self.try_text_model().unwrap()
+    }
+
+    /// Falla si el control se sustituye justo mientras se consulta.
+    fn try_text_model(&self) -> windows::core::Result<ITextDocument> {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let mut raw = std::ptr::null_mut();
@@ -258,9 +315,8 @@ impl App {
                 OBJID_NATIVEOM.0 as u32,
                 &ITextDocument::IID,
                 &mut raw,
-            )
-            .unwrap();
-            ITextDocument::from_raw(raw)
+            )?;
+            Ok(ITextDocument::from_raw(raw))
         }
     }
 
@@ -355,19 +411,19 @@ impl App {
         }
     }
 
-    fn text(&self) -> String {
+    fn text(&self) -> windows::core::Result<String> {
         unsafe {
-            let range = self.text_model().Range(0, i32::MAX).unwrap();
+            let range = self.try_text_model()?.Range(0, i32::MAX)?;
             // El control añade siempre un salto final propio.
-            let text = string(&range.GetText().unwrap());
-            text.strip_suffix('\r').unwrap_or(&text).to_owned()
+            let text = string(&range.GetText()?);
+            Ok(text.strip_suffix('\r').unwrap_or(&text).to_owned())
         }
     }
 
     fn wait_text(&self, expected: &str) {
         self.wait_for(
             &format!("texto {expected:?}, hay {:?}", self.text()),
-            || (self.text() == expected).then_some(()),
+            || (self.text().ok()? == expected).then_some(()),
         );
     }
 
@@ -511,6 +567,7 @@ fn external_change_is_never_overwritten_silently() {
     fs::write(&file.0, b"otro").unwrap();
     app.command(command::SAVE);
     app.answer(FIRST);
+    app.wait_text("otro");
     app.type_text("z");
     app.command(command::SAVE);
     app.wait_title("externo.cs");
@@ -637,7 +694,10 @@ fn a_screen_reader_can_read_and_hear_the_editor() {
             element.CurrentClassName().unwrap(),
             element.CurrentProviderDescription().unwrap(),
         );
-        assert_eq!(string(&element.CurrentName().unwrap()), "Editor de código");
+        assert_eq!(
+            string(&element.CurrentName().unwrap()),
+            "lector.cs, editor de código"
+        );
         assert!(element.CurrentIsKeyboardFocusable().unwrap().as_bool());
         let pattern: IUIAutomationTextPattern =
             element.GetCurrentPatternAs(UIA_TextPatternId).unwrap();
@@ -801,6 +861,190 @@ fn line_commands_are_announced() {
 }
 
 #[test]
+fn each_tab_keeps_its_own_state() {
+    let a = TempFile::new("a & b.cs", b"uno\n");
+    let b = TempFile::new("dos.cs", b"dos\n");
+    // El tercer argumento repite el primero: no se duplica la pestaña.
+    let app = App::start_many(&[&a, &b, &a]);
+    app.wait_title("a & b.cs");
+    assert_eq!(app.tab_names(), ["a & b.cs", "dos.cs"]);
+    app.type_text("x");
+    app.wait_title("*a & b.cs, modificado");
+    app.command(command::NEXT_TAB);
+    app.wait_title("dos.cs");
+    app.wait_text("dos\r");
+    app.select(2, 3);
+    app.command(command::UNDO);
+    app.command(command::PREVIOUS_TAB);
+    app.wait_title("*a & b.cs, modificado");
+    assert_eq!(app.tab_names(), ["a & b.cs, modificado", "dos.cs"]);
+    assert_eq!(app.selected(), (1, 1));
+    app.command(command::UNDO);
+    app.wait_title("a & b.cs");
+    app.command(command::PREVIOUS_TAB);
+    app.wait_title("dos.cs");
+    assert_eq!(app.selected(), (2, 3));
+
+    // Documento nuevo, cierre y reapertura.
+    app.command(command::NEW);
+    app.wait_title("Sin título");
+    assert_eq!(app.tab_names().len(), 3);
+    app.command(command::CLOSE);
+    app.wait_title("dos.cs");
+    app.command(command::CLOSE);
+    app.wait_title("a & b.cs");
+    app.command(command::CLOSE);
+    app.wait_title("Sin título");
+    app.command(command::REOPEN);
+    app.wait_title("a & b.cs");
+    // Sustituye al documento vacío.
+    assert_eq!(app.tab_names(), ["a & b.cs"]);
+    app.command(command::REOPEN);
+    app.wait_title("dos.cs");
+}
+
+#[test]
+fn leaving_with_several_changed_documents() {
+    let a = TempFile::new("varios1.cs", b"a");
+    let b = TempFile::new("varios2.cs", b"b");
+    let c = TempFile::new("varios3.cs", b"c");
+    let change = |app: &App| {
+        app.type_text("1");
+        app.command(command::NEXT_TAB);
+        app.wait_title("varios1.cs");
+        app.type_text("2");
+        app.wait_title("*varios1.cs, modificado");
+        app.close();
+    };
+    let app = App::start_many(&[&a, &b, &c]);
+    change(&app);
+    app.answer(CANCEL);
+    assert!(!app.has_exited(Duration::from_millis(100)));
+    assert_eq!(app.tab_names().len(), 3);
+    app.close();
+    app.answer(SECOND);
+    assert!(app.has_exited(WAIT));
+    assert_eq!((a.bytes(), c.bytes()), (b"a".to_vec(), b"c".to_vec()));
+    let app = App::start_many(&[&a, &b, &c]);
+    change(&app);
+    app.answer(FIRST);
+    assert!(app.has_exited(WAIT));
+    let saved = (a.bytes(), b.bytes(), c.bytes());
+    assert_eq!(saved, (b"2a".to_vec(), b"b".to_vec(), b"1c".to_vec()));
+}
+
+#[test]
+fn a_change_in_a_hidden_tab_is_not_lost_on_exit() {
+    let a = TempFile::new("oculta1.cs", b"a");
+    let b = TempFile::new("oculta2.cs", b"b");
+    let app = App::start_many(&[&a, &b]);
+    app.type_text("x");
+    app.command(command::NEXT_TAB);
+    app.wait_title("oculta1.cs");
+    app.close();
+    app.dialog();
+    // Al preguntar se muestra el documento del que se habla.
+    app.wait_title("*oculta2.cs, modificado");
+    app.answer(FIRST);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(b.bytes(), b"xb");
+}
+
+#[test]
+fn tabs_can_be_used_with_the_keyboard() {
+    let a = TempFile::new("teclado1.cs", b"a");
+    let b = TempFile::new("teclado2.cs", b"b");
+    let app = App::start_many(&[&a, &b]);
+    let focus = || unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let thread = GetWindowThreadProcessId(app.window.get(), None);
+        GetGUIThreadInfo(thread, &mut info).unwrap();
+        info.hwndFocus
+    };
+    let wait_focus = |target: HWND| {
+        app.wait_for("foco", || (focus() == target).then_some(()));
+    };
+    let press = |target, key: VIRTUAL_KEY| unsafe {
+        PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
+    };
+    let (editor, bar) = (app.editor(), app.tab_bar());
+    app.chord(editor, &[VK_CONTROL], VK_TAB, || {
+        app.title().starts_with("teclado1")
+    });
+    wait_focus(app.editor());
+    press(app.editor(), VK_F6);
+    wait_focus(bar);
+    // Las flechas cambian de documento sin salir de la barra.
+    press(bar, VK_RIGHT);
+    app.wait_title("teclado2.cs");
+    wait_focus(bar);
+    press(bar, VK_RETURN);
+    wait_focus(app.editor());
+    app.type_text("z");
+    app.wait_title("*teclado2.cs, modificado");
+}
+
+#[test]
+fn colors_are_kept_or_updated_when_switching_tabs() {
+    let a = TempFile::new("color1.cs", b"class A { }\n");
+    let b = TempFile::new("color2.cs", b"class B { }\n");
+    let app = App::start_many(&[&a, &b]);
+    app.enable_color();
+    let colored = |expected: bool| {
+        app.wait_for("color", || {
+            ((app.color_at(0) != tomAutoColor.0) == expected).then_some(())
+        });
+    };
+    colored(true);
+    app.command(command::NEXT_TAB);
+    app.wait_title("color1.cs");
+    colored(true);
+    app.command(command::COLOR);
+    colored(false);
+    app.command(command::NEXT_TAB);
+    app.wait_title("color2.cs");
+    colored(false);
+    app.command(command::COLOR);
+    colored(true);
+    app.command(command::NEXT_TAB);
+    app.wait_title("color1.cs");
+    colored(true);
+    app.type_text("class ");
+    colored(true);
+    app.wait_title("*color1.cs, modificado");
+}
+
+/// `cargo test --release --test app measure_tabs -- --ignored --nocapture`
+#[test]
+#[ignore = "medición"]
+fn measure_tabs() {
+    let files: Vec<TempFile> = (0..20)
+        .map(|i| {
+            let line = "    private int valor = 12345; // comentario\r\n";
+            TempFile::new(&format!("pestaña{i}.cs"), line.repeat(220).as_bytes())
+        })
+        .collect();
+    for count in [1, 5, 20] {
+        let app = App::start_many(&files.iter().take(count).collect::<Vec<_>>());
+        app.enable_color();
+        std::thread::sleep(Duration::from_secs(2));
+        for _ in 0..count * 2 {
+            app.command(command::NEXT_TAB);
+        }
+        std::thread::sleep(Duration::from_millis(count as u64 * 100));
+        let m = app.memory();
+        println!(
+            "{count} pestañas de 10 KiB: working set {:.1} MiB, privada {:.1} MiB",
+            m.WorkingSetSize as f64 / 1_048_576.0,
+            m.PrivateUsage as f64 / 1_048_576.0
+        );
+    }
+}
+
+#[test]
 fn control_and_arrows_scroll_without_moving_the_caret() {
     let file = TempFile::new("largo.txt", &b"x\n".repeat(300));
     let app = App::start(Some(&file.0));
@@ -832,7 +1076,7 @@ fn shortcuts_can_be_changed_in_a_file() {
     let folder = std::env::temp_dir().join(format!("ace-atajos-{}", std::process::id()));
     fs::create_dir_all(&folder).unwrap();
     let file = folder.join("atajos.json");
-    let app = App::launch_with(None, &folder);
+    let app = App::launch_with(&[], &folder);
     app.wait_window();
     assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+F");
     assert_eq!(
@@ -842,9 +1086,7 @@ fn shortcuts_can_be_changed_in_a_file() {
 
     // La primera vez crea el archivo con los atajos en uso y lo abre.
     app.command(command::EDIT_SHORTCUTS);
-    let editor = app.wait_for("editor de atajos", || app.other_window());
-    unsafe { PostMessageW(Some(editor), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
-    app.wait_for("cierre", || app.other_window().is_none().then_some(()));
+    app.wait_title("atajos.json");
     let json = fs::read_to_string(&file).unwrap();
     assert!(json.contains(r#""buscar": "Ctrl+F""#), "{json}");
 
