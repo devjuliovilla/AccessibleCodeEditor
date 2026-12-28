@@ -26,8 +26,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_MENU, VK_RETURN,
-    VK_RIGHT, VK_SHIFT, VK_TAB,
+    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU, VK_O,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -74,6 +74,61 @@ impl App {
                 .map(|i| string(&items.GetElement(i).unwrap().CurrentName().unwrap()))
                 .collect()
         }
+    }
+
+    /// Elementos de la lista del diálogo abierto, como los ve un lector.
+    fn list_items(&self) -> Vec<String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let list = GetDlgItem(Some(self.dialog()), field::LIST.into()).unwrap();
+            self.children(list, UIA_ListItemControlTypeId)
+        }
+    }
+
+    /// Elementos a la vista del árbol.
+    fn tree_items(&self) -> Vec<String> {
+        self.children(self.tree(), UIA_TreeItemControlTypeId)
+    }
+
+    fn children(&self, window: HWND, kind: UIA_CONTROLTYPE_ID) -> Vec<String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            let parent = automation.ElementFromHandle(window).unwrap();
+            let kind = automation
+                .CreatePropertyCondition(UIA_ControlTypePropertyId, &kind.0.into())
+                .unwrap();
+            let items = parent.FindAll(TreeScope_Descendants, &kind).unwrap();
+            (0..items.Length().unwrap())
+                .map(|i| string(&items.GetElement(i).unwrap().CurrentName().unwrap()))
+                .collect()
+        }
+    }
+
+    fn tree(&self) -> HWND {
+        let parent = Some(self.window.get());
+        unsafe { FindWindowExW(parent, None, w!("SysTreeView32"), None) }.unwrap()
+    }
+
+    fn focus(&self) -> HWND {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            let thread = GetWindowThreadProcessId(self.window.get(), None);
+            GetGUIThreadInfo(thread, &mut info).unwrap();
+        }
+        info.hwndFocus
+    }
+
+    fn wait_focus(&self, target: HWND) {
+        self.wait_for("foco", || (self.focus() == target).then_some(()));
+    }
+
+    fn key(&self, target: HWND, key: VIRTUAL_KEY) {
+        unsafe { PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)) }.unwrap();
     }
 
     fn tab_bar(&self) -> HWND {
@@ -1044,6 +1099,158 @@ fn measure_tabs() {
     }
 }
 
+/// Carpeta de prueba con algunos archivos.
+struct TempFolder(PathBuf);
+
+impl TempFolder {
+    fn new(name: &str, files: &[&str]) -> Self {
+        let root = std::env::temp_dir().join(format!("ace-{}-{name}", std::process::id()));
+        for file in files {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+        Self(root)
+    }
+
+    fn title(&self, file: &str) -> String {
+        format!("{file} - {}", self.0.file_name().unwrap().display())
+    }
+}
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn folder_tree_with_the_keyboard() {
+    let folder = TempFolder::new("arbol", &["b.txt", "a\\uno.txt", "a\\dos.txt"]);
+    fs::create_dir(folder.0.join("vacia")).unwrap();
+    let app = App::start(Some(&folder.0));
+    app.wait_title(&folder.title("Sin título"));
+    let root = folder.0.file_name().unwrap().to_string_lossy().into_owned();
+    let names = |extra: &[&str]| {
+        let mut all = vec![root.clone(), "a".into()];
+        all.extend(extra.iter().map(|s| (*s).to_owned()));
+        all.extend(["vacia".into(), "b.txt".into()]);
+        all
+    };
+    assert_eq!(app.tree_items(), names(&[]));
+    // F6 pasa por el texto, la carpeta y las pestañas.
+    let tree = app.tree();
+    app.wait_focus(app.editor());
+    app.key(app.editor(), VK_F6);
+    app.wait_focus(tree);
+    app.key(tree, VK_F6);
+    app.wait_focus(app.tab_bar());
+    app.key(app.tab_bar(), VK_F6);
+    app.wait_focus(app.editor());
+    app.command(command::FOCUS_TREE);
+    app.wait_focus(tree);
+    // Flecha derecha lee la carpeta; Intro abre el archivo.
+    app.key(tree, VK_DOWN);
+    app.key(tree, VK_RIGHT);
+    app.wait_for("carpeta expandida", || {
+        (app.tree_items() == names(&["dos.txt", "uno.txt"])).then_some(())
+    });
+    app.key(tree, VK_DOWN);
+    app.key(tree, VK_RETURN);
+    app.wait_title(&folder.title("dos.txt"));
+    app.wait_focus(app.editor());
+    // Al actualizar aparecen los archivos nuevos y nada se contrae.
+    fs::write(folder.0.join("a\\tres.txt"), b"").unwrap();
+    app.command(command::REFRESH_FOLDER);
+    app.wait_for("archivo nuevo", || {
+        (app.tree_items() == names(&["dos.txt", "tres.txt", "uno.txt"])).then_some(())
+    });
+    // Ocultar el árbol no deja el foco perdido.
+    app.command(command::FOCUS_TREE);
+    app.wait_focus(tree);
+    app.command(command::TOGGLE_TREE);
+    app.wait_focus(app.editor());
+    app.command(command::CLOSE_FOLDER);
+    app.wait_title("dos.txt");
+}
+
+#[test]
+fn opening_a_file_by_name() {
+    let files = [
+        "src\\app.rs",
+        "src\\apoyo.rs",
+        "leeme.txt",
+        "node_modules\\app.js",
+    ];
+    let folder = TempFolder::new("nombre", &files);
+    let app = App::start(Some(&folder.0));
+    app.command(command::QUICK_OPEN);
+    let wait_list = |expected: &[&str]| {
+        app.wait_for("lista", || (app.list_items() == expected).then_some(()));
+    };
+    wait_list(&["apoyo.rs, src", "app.rs, src", "leeme.txt"]);
+    app.fill(field::FILTER, "zzz");
+    wait_list(&[]);
+    app.press(field::OPEN);
+    // Sin resultados sigue abierto.
+    std::thread::sleep(Duration::from_millis(100));
+    app.fill(field::FILTER, "src ap");
+    wait_list(&["apoyo.rs, src", "app.rs, src"]);
+    // Flecha abajo lleva a la lista.
+    let item = |id: u16| unsafe { GetDlgItem(Some(app.dialog()), id.into()) }.unwrap();
+    app.key(item(field::FILTER), VK_DOWN);
+    app.wait_focus(item(field::LIST));
+    app.key(item(field::LIST), VK_DOWN);
+    app.press(field::OPEN);
+    app.wait_no_dialog();
+    app.wait_title(&folder.title("app.rs"));
+}
+
+#[test]
+fn two_step_shortcut_opens_the_folder_dialog() {
+    let app = App::start(None);
+    let ctrl = [VK_CONTROL];
+    // El primer paso no tiene efecto visible: se da tiempo a que se lea.
+    let settle = || {
+        std::thread::sleep(Duration::from_millis(100));
+        true
+    };
+    // Un segundo paso sin acción no hace nada ni escribe en el texto.
+    app.chord(app.editor(), &ctrl, VK_K, settle);
+    app.key(app.editor(), VK_D);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(app.find("#32770").is_none());
+    app.wait_text("");
+    let steps = || {
+        app.chord(app.editor(), &ctrl, VK_K, settle);
+        app.chord(app.editor(), &ctrl, VK_O, || app.find("#32770").is_some());
+    };
+    steps();
+    let mut title = [0; 64];
+    let n = unsafe { GetWindowTextW(app.dialog(), &mut title) } as usize;
+    assert_eq!(String::from_utf16_lossy(&title[..n]), "Abrir carpeta");
+}
+
+#[test]
+fn the_shortcut_list_can_be_read_line_by_line() {
+    let app = App::start(None);
+    app.command(command::SHORTCUTS);
+    app.dialog();
+    let items = app.list_items();
+    assert!(items.contains(&"Ctrl+F: Buscar".to_owned()), "{items:?}");
+    assert!(items.contains(&"Ctrl+K Ctrl+O: Abrir carpeta".to_owned()));
+    assert!(items.len() > 35);
+    let list = unsafe { GetDlgItem(Some(app.dialog()), field::LIST.into()) }.unwrap();
+    app.wait_focus(list);
+    let position = || unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+    assert_eq!(position(), 0);
+    app.key(list, VK_DOWN);
+    app.wait_for("segundo elemento", || (position() == 1).then_some(()));
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    app.wait_focus(app.editor());
+}
+
 #[test]
 fn control_and_arrows_scroll_without_moving_the_caret() {
     let file = TempFile::new("largo.txt", &b"x\n".repeat(300));
@@ -1108,7 +1315,11 @@ fn shortcuts_can_be_changed_in_a_file() {
     // Un error se explica una sola vez y no deja sin atajos.
     fs::write(&file, "{ esto no es JSON").unwrap();
     activate();
-    app.answer(CANCEL);
+    app.dialog();
+    let errors = app.list_items();
+    assert!(errors[0].contains("línea 1"), "{errors:?}");
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
     assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+F");
     app.chord(app.editor(), &[VK_CONTROL], VK_F, || {
         app.find("#32770").is_some()
@@ -1265,4 +1476,28 @@ fn measure_dialog_memory() {
         app.wait_for("cierre", || app.find("#32770").is_none().then_some(()));
         show(&format!("tras abrir el diálogo {round} veces"));
     }
+}
+
+/// `cargo test --release --test app measure_folder -- --ignored --nocapture`
+#[test]
+#[ignore = "medición"]
+fn measure_folder() {
+    let app = App::start(Some(Path::new(env!("CARGO_MANIFEST_DIR"))));
+    let show = |moment: &str| {
+        std::thread::sleep(Duration::from_secs(1));
+        let m = app.memory();
+        println!(
+            "{moment}: working set {:.1} MiB, privada {:.1} MiB",
+            m.WorkingSetSize as f64 / 1_048_576.0,
+            m.PrivateUsage as f64 / 1_048_576.0
+        );
+    };
+    show("carpeta abierta");
+    let start = Instant::now();
+    app.command(command::QUICK_OPEN);
+    app.wait_for("lista", || (!app.list_items().is_empty()).then_some(()));
+    println!("lista de archivos en {} ms", start.elapsed().as_millis());
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    show("tras abrir por nombre");
 }
