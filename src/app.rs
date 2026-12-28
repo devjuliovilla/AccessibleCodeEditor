@@ -108,7 +108,7 @@ const MAX_SPOKEN_LINE: usize = 200;
 const MAX_SUGGESTION: usize = 200;
 
 const SHORTCUTS: &str = "Ctrl+N: nuevo\nCtrl+Mayús+N: nueva ventana\nCtrl+O: abrir\nCtrl+S: guardar\n\
-Ctrl+Mayús+S: guardar como\nCtrl+W o Ctrl+F4: cerrar documento\nAlt+F4: salir\n\
+Ctrl+Mayús+S: guardar como\nCtrl+W o Ctrl+F4: cerrar documento\nAlt+F4 o Ctrl+Mayús+W: salir\n\
 Ctrl+Z y Ctrl+Y: deshacer y rehacer\nCtrl+X, Ctrl+C y Ctrl+V: cortar, copiar y pegar\n\
 Ctrl+A: seleccionar todo\n\
 Ctrl+F: buscar\nF3 y Mayús+F3: resultado siguiente y anterior\nCtrl+H: reemplazar\n\
@@ -207,6 +207,7 @@ fn accelerators() -> Vec<ACCEL> {
         letter(ctrl, 'S', command::SAVE),
         letter(ctrl | FSHIFT, 'S', command::SAVE_AS),
         letter(ctrl, 'W', command::CLOSE),
+        letter(ctrl | FSHIFT, 'W', command::EXIT),
         key(ctrl, VK_F4, command::CLOSE),
         letter(ctrl, 'Z', command::UNDO),
         letter(ctrl, 'Y', command::REDO),
@@ -249,7 +250,7 @@ fn build_menu() -> Result<HMENU> {
         Some((command::SAVE_AS, "Guardar &como…\tCtrl+Mayús+S")),
         None,
         Some((command::CLOSE, "Ce&rrar documento\tCtrl+W o Ctrl+F4")),
-        Some((command::EXIT, "&Salir\tAlt+F4")),
+        Some((command::EXIT, "&Salir\tAlt+F4 o Ctrl+Mayús+W")),
     ];
     const EDIT: &[MenuItem] = &[
         Some((command::UNDO, "&Deshacer\tCtrl+Z")),
@@ -1566,5 +1567,28 @@ unsafe extern "system" fn window_proc(
             return result;
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcuts_are_unique_and_close_as_expected() {
+        let all = accelerators();
+        let find = |flags, key| {
+            let same = |a: &&ACCEL| a.fVirt == flags && a.key == key;
+            let found: Vec<u16> = all.iter().filter(same).map(|a| a.cmd).collect();
+            assert!(found.len() <= 1, "atajo repetido: {found:?}");
+            found.first().copied()
+        };
+        for a in &all {
+            find(a.fVirt, a.key);
+        }
+        let ctrl = FCONTROL | FVIRTKEY;
+        let w = u16::from(b'W');
+        assert_eq!(find(ctrl, w), Some(command::CLOSE));
+        assert_eq!(find(ctrl | FSHIFT, w), Some(command::EXIT));
     }
 }

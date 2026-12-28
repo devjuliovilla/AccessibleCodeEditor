@@ -26,7 +26,7 @@ Ctrl+Mayús+S guarda con otro nombre.
 
 Ctrl+W o Ctrl+F4 cierran el documento.
 
-Alt+F4 sale del programa.
+Alt+F4 o Ctrl+Mayús+W salen del programa.
 
 ## Atajos de edición
 
