@@ -1,0 +1,15 @@
+/target/
+
+# Notas de prueba personales, con rutas del equipo.
+/COMO-PROBAR.md
+/PROBAR-*.md
+/QUE-SE-HIZO.md
+
+# Configuración local y secretos.
+.vscode/
+.vs/
+.idea/
+.env
+*.user
+*.log
+*.dmp

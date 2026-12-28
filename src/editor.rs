@@ -1,0 +1,623 @@
+//! Envoltorio de RichEdit 4.1 (`RICHEDIT50W`) como editor de texto plano.
+//!
+//! No se cambia la clase ni el proveedor accesible del control: NVDA reconoce
+//! `RICHEDIT50W` y lo lee mediante su Text Object Model.
+
+use windows::Win32::Foundation::{
+    COLORREF, E_NOINTERFACE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::DEFAULT_CHARSET;
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_UNICODETEXT, RevokeDragDrop};
+use windows::Win32::UI::Controls::RichEdit::*;
+use windows::Win32::UI::Controls::{
+    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_SETREADONLY, EM_UNDO,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
+    VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BSTR, IUnknown, Interface, Result, w};
+
+use crate::document::{CR, normalize};
+use crate::highlight::Span;
+
+const EM_SETEDITSTYLEEX: u32 = WM_USER + 275;
+const UTF16_CODEPAGE: u32 = 1200;
+const UNDO_LIMIT: usize = 10_000;
+const FONT_POINTS: i32 = 11;
+
+pub struct Editor {
+    hwnd: HWND,
+    document: ITextDocument,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Selection {
+    pub start: usize,
+    pub end: usize,
+}
+
+/// El control alteró el texto al cargarlo, así que guardarlo no sería fiel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextAltered;
+
+impl Editor {
+    pub fn create(parent: HWND, id: u16) -> Result<Self> {
+        // SAFETY: llamadas del hilo de interfaz con punteros válidos durante
+        // cada llamada. La biblioteca queda cargada hasta terminar el proceso.
+        unsafe {
+            LoadLibraryW(w!("Msftedit.dll"))?;
+            let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | WS_HSCROLL;
+            let edit_style = ES_MULTILINE | ES_AUTOVSCROLL | ES_AUTOHSCROLL | ES_NOHIDESEL;
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                MSFTEDIT_CLASS,
+                w!(""),
+                style | WINDOW_STYLE(edit_style as u32),
+                0,
+                0,
+                0,
+                0,
+                Some(parent),
+                Some(HMENU(id as usize as *mut _)),
+                Some(GetModuleHandleW(None)?.into()),
+                None,
+            )?;
+            let document = text_document(hwnd)?;
+            let editor = Self { hwnd, document };
+            editor.configure();
+            Ok(editor)
+        }
+    }
+
+    fn configure(&self) {
+        self.send(EM_EXLIMITTEXT, 0, 0x7FFF_FFFE);
+        self.send(EM_SETUNDOLIMIT, UNDO_LIMIT, 0);
+        // Ancho de línea ilimitado: una línea en pantalla es una línea lógica.
+        self.send(EM_SETTARGETDEVICE, 0, 1);
+        // Sin corrección, predicción ni cambios automáticos de teclado.
+        let options = self.send(EM_GETLANGOPTIONS, 0, 0) as u32
+            & !(IMF_SPELLCHECKING | IMF_TKBPREDICTION | IMF_AUTOKEYBOARD | IMF_AUTOFONTSIZEADJUST);
+        self.send(EM_SETLANGOPTIONS, 0, options as isize);
+        let plain = (SES_EX_NOTABLE | SES_EX_NOMATH) as usize;
+        self.send(EM_SETEDITSTYLEEX, plain, plain as isize);
+        self.set_font();
+        self.enable_events();
+        // SAFETY: la ventana es de este hilo y la función vive todo el proceso.
+        unsafe {
+            // Arrastrar texto podría insertar formato u objetos.
+            let _ = RevokeDragDrop(self.hwnd);
+            let _ = SetWindowSubclass(self.hwnd, Some(plain_text_keys), 1, 0);
+        }
+    }
+
+    fn set_font(&self) {
+        let mut format = CHARFORMATW {
+            cbSize: size_of::<CHARFORMATW>() as u32,
+            dwMask: CFM_FACE | CFM_SIZE | CFM_CHARSET | CFM_COLOR,
+            dwEffects: CFE_AUTOCOLOR,
+            yHeight: FONT_POINTS * 20,
+            crTextColor: COLORREF(0),
+            bCharSet: DEFAULT_CHARSET,
+            ..Default::default()
+        };
+        for (slot, unit) in format.szFaceName.iter_mut().zip("Consolas".encode_utf16()) {
+            *slot = unit;
+        }
+        self.send(
+            EM_SETCHARFORMAT,
+            SCF_DEFAULT as usize,
+            &raw const format as isize,
+        );
+    }
+
+    fn enable_events(&self) {
+        self.send(EM_SETEVENTMASK, 0, (ENM_CHANGE | ENM_SELCHANGE) as isize);
+    }
+
+    fn send(&self, message: u32, wparam: usize, lparam: isize) -> isize {
+        // SAFETY: cada llamada pasa punteros a datos vivos durante el envío.
+        unsafe {
+            SendMessageW(
+                self.hwnd,
+                message,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam)),
+            )
+        }
+        .0
+    }
+
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+
+    /// Sustituye todo el contenido y vacía el historial de deshacer.
+    pub fn load(&self, text: &[u16]) -> std::result::Result<(), TextAltered> {
+        let mut source = text;
+        self.send(EM_SETEVENTMASK, 0, 0);
+        let mut stream = EDITSTREAM {
+            dwCookie: &raw mut source as usize,
+            dwError: 0,
+            pfnCallback: Some(feed),
+        };
+        self.send(
+            EM_STREAMIN,
+            (SF_TEXT | SF_UNICODE) as usize,
+            &raw mut stream as isize,
+        );
+        self.send(EM_EMPTYUNDOBUFFER, 0, 0);
+        self.select(Selection { start: 0, end: 0 });
+        self.enable_events();
+        if self.text() == text {
+            Ok(())
+        } else {
+            Err(TextAltered)
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        let query = GETTEXTLENGTHEX {
+            flags: GTL_PRECISE | GTL_NUMCHARS,
+            codepage: UTF16_CODEPAGE,
+        };
+        self.send(EM_GETTEXTLENGTHEX, &raw const query as usize, 0)
+            .max(0) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Texto completo; cada salto de línea es un solo CR.
+    pub fn text(&self) -> Vec<u16> {
+        let mut buffer = vec![0u16; self.len() + 1];
+        let query = GETTEXTEX {
+            cb: (buffer.len() * 2) as u32,
+            flags: GT_DEFAULT,
+            codepage: UTF16_CODEPAGE,
+            ..Default::default()
+        };
+        let copied = self.send(
+            EM_GETTEXTEX,
+            &raw const query as usize,
+            buffer.as_mut_ptr() as isize,
+        );
+        buffer.truncate(copied.max(0) as usize);
+        buffer
+    }
+
+    pub fn text_range(&self, start: usize, end: usize) -> Vec<u16> {
+        // SAFETY: objeto COM del hilo de interfaz.
+        unsafe { self.document.Range(start as i32, end as i32) }
+            .and_then(|range| unsafe { range.GetText() })
+            .map(|text| text.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn selection(&self) -> Selection {
+        let mut range = CHARRANGE::default();
+        self.send(EM_EXGETSEL, 0, &raw mut range as isize);
+        Selection {
+            start: range.cpMin.max(0) as usize,
+            end: range.cpMax.max(0) as usize,
+        }
+    }
+
+    pub fn select(&self, selection: Selection) {
+        let range = CHARRANGE {
+            cpMin: selection.start as i32,
+            cpMax: selection.end as i32,
+        };
+        self.send(EM_EXSETSEL, 0, &raw const range as isize);
+    }
+
+    // Las líneas se cuentan como párrafos: el control parte en varias filas las
+    // líneas de muchos miles de caracteres, aunque el ajuste esté desactivado.
+
+    pub fn line_count(&self) -> usize {
+        self.line_of(self.len()) + 1
+    }
+
+    /// Línea lógica, desde 0, que contiene la posición.
+    pub fn line_of(&self, position: usize) -> usize {
+        // SAFETY: objeto COM del hilo de interfaz.
+        unsafe {
+            self.document
+                .Range(position as i32, position as i32)
+                .and_then(|range| range.GetIndex(tomParagraph.0))
+        }
+        .map_or(0, |index| (index - 1).max(0) as usize)
+    }
+
+    /// Principio de la línea lógica que contiene la posición.
+    pub fn line_start(&self, position: usize) -> usize {
+        // SAFETY: objeto COM del hilo de interfaz.
+        unsafe {
+            let range = self.document.Range(position as i32, position as i32);
+            range.and_then(|range| {
+                range.StartOf(tomParagraph.0, tomMove.0)?;
+                range.GetStart()
+            })
+        }
+        .map_or(position, |start| start.max(0) as usize)
+    }
+
+    pub fn first_visible_line(&self) -> usize {
+        self.send(EM_GETFIRSTVISIBLELINE, 0, 0).max(0) as usize
+    }
+
+    pub fn scroll_position(&self) -> (i32, i32) {
+        let mut point = POINT::default();
+        self.send(EM_GETSCROLLPOS, 0, &raw mut point as isize);
+        (point.x, point.y)
+    }
+
+    /// Inserta texto plano sobre la selección, como una sola acción de deshacer.
+    pub fn insert(&self, text: &[u16]) {
+        insert_plain(self.hwnd, text);
+    }
+
+    pub fn paste(&self) {
+        paste_plain(self.hwnd);
+    }
+
+    pub fn copy(&self) {
+        self.send(WM_COPY, 0, 0);
+    }
+
+    pub fn cut(&self) {
+        self.send(WM_CUT, 0, 0);
+    }
+
+    pub fn undo(&self) -> bool {
+        self.send(EM_UNDO, 0, 0) != 0
+    }
+
+    pub fn redo(&self) -> bool {
+        self.send(EM_REDO, 0, 0) != 0
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.send(EM_CANUNDO, 0, 0) != 0
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.send(EM_CANREDO, 0, 0) != 0
+    }
+
+    pub fn set_read_only(&self, read_only: bool) {
+        self.send(EM_SETREADONLY, usize::from(read_only), 0);
+    }
+
+    /// Cambia solo colores mediante rangos independientes: no mueve la
+    /// selección ni el desplazamiento y no entra en el historial de deshacer.
+    pub fn paint(&self) -> Result<Painter<'_>> {
+        self.send(EM_SETEVENTMASK, 0, 0);
+        // SAFETY: objetos COM del hilo de interfaz.
+        unsafe {
+            let painter = Painter {
+                editor: self,
+                range: self.document.Range(0, 0)?,
+            };
+            let _ = self.document.Undo(tomSuspend.0);
+            let _ = self.document.Freeze();
+            Ok(painter)
+        }
+    }
+}
+
+/// Mientras existe, la pantalla y el historial de deshacer están en pausa.
+pub struct Painter<'a> {
+    editor: &'a Editor,
+    range: ITextRange,
+}
+
+impl Painter<'_> {
+    pub fn reset(&self, start: usize, end: usize) -> Result<()> {
+        self.color(start, end, tomAutoColor.0)
+    }
+
+    pub fn span(&self, span: &Span) -> Result<()> {
+        self.color(span.start, span.end, span.color as i32)
+    }
+
+    fn color(&self, start: usize, end: usize, color: i32) -> Result<()> {
+        if start == end {
+            return Ok(());
+        }
+        // SAFETY: objetos COM del hilo de interfaz.
+        unsafe {
+            self.range.SetRange(start as i32, end as i32)?;
+            self.range.GetFont()?.SetForeColor(color)
+        }
+    }
+}
+
+impl Drop for Painter<'_> {
+    fn drop(&mut self) {
+        // SAFETY: deshace las dos pausas de `Editor::paint`.
+        unsafe {
+            let _ = self.editor.document.Unfreeze();
+            let _ = self.editor.document.Undo(tomResume.0);
+        }
+        self.editor.enable_events();
+    }
+}
+
+/// Entrega el texto a EM_STREAMIN. `cookie` apunta al trozo pendiente.
+unsafe extern "system" fn feed(cookie: usize, buffer: *mut u8, size: i32, done: *mut i32) -> u32 {
+    // SAFETY: `load` mantiene vivo el trozo pendiente mientras dura el mensaje
+    // y RichEdit ofrece `size` bytes en `buffer`.
+    unsafe {
+        let pending = &mut *(cookie as *mut &[u16]);
+        let count = pending.len().min(size.max(0) as usize / 2);
+        std::ptr::copy_nonoverlapping(pending.as_ptr().cast::<u8>(), buffer, count * 2);
+        *pending = &pending[count..];
+        *done = (count * 2) as i32;
+    }
+    0
+}
+
+/// Modelo de texto del control, el mismo que consulta NVDA.
+fn text_document(hwnd: HWND) -> Result<ITextDocument> {
+    let mut ole: Option<IUnknown> = None;
+    // SAFETY: el control escribe una interfaz con su referencia ya contada.
+    unsafe {
+        SendMessageW(
+            hwnd,
+            EM_GETOLEINTERFACE,
+            None,
+            Some(LPARAM(&raw mut ole as isize)),
+        );
+    }
+    ole.ok_or_else(|| E_NOINTERFACE.into())
+        .and_then(|ole| ole.cast())
+}
+
+/// Sustituye la selección. No se usa EM_REPLACESEL porque interpreta como
+/// formato el texto que empieza por `{\\rtf`.
+fn insert_plain(hwnd: HWND, text: &[u16]) {
+    let mut text = normalize(text);
+    // RichEdit no puede conservar estos separadores; se vuelven saltos normales.
+    for unit in &mut text {
+        if matches!(*unit, 0x2028 | 0x2029) {
+            *unit = CR;
+        }
+    }
+    let Ok(document) = text_document(hwnd) else {
+        return;
+    };
+    // SAFETY: objetos COM del hilo de interfaz.
+    unsafe {
+        if let Ok(selection) = document.GetSelection()
+            && selection.SetText(&BSTR::from_wide(&text)).is_ok()
+        {
+            let _ = selection.Collapse(tomEnd.0);
+            let _ = selection.ScrollIntoView(tomEnd.0);
+        }
+    }
+}
+
+fn paste_plain(hwnd: HWND) {
+    // SAFETY: el portapapeles se cierra siempre y el bloque se lee dentro de su
+    // tamaño real mientras está bloqueado.
+    let text = unsafe {
+        if IsClipboardFormatAvailable(u32::from(CF_UNICODETEXT.0)).is_err()
+            || OpenClipboard(Some(hwnd)).is_err()
+        {
+            return;
+        }
+        let text = GetClipboardData(u32::from(CF_UNICODETEXT.0))
+            .ok()
+            .and_then(|handle| {
+                let memory = HGLOBAL(handle.0);
+                let data = GlobalLock(memory).cast::<u16>();
+                if data.is_null() {
+                    return None;
+                }
+                let units = std::slice::from_raw_parts(data, GlobalSize(memory) / 2);
+                let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                let copy = units[..end].to_vec();
+                let _ = GlobalUnlock(memory);
+                Some(copy)
+            });
+        let _ = CloseClipboard();
+        text
+    };
+    if let Some(text) = text {
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        if style & ES_READONLY == 0 {
+            insert_plain(hwnd, &text);
+        }
+    }
+}
+
+/// Principio de la línea lógica y espacios o tabuladores con los que empieza
+/// la línea de `position`, sin pasar de `limit`.
+fn leading_whitespace(
+    document: &ITextDocument,
+    position: i32,
+    limit: i32,
+) -> Result<(i32, Vec<u16>)> {
+    // SAFETY: objetos COM del hilo de interfaz.
+    unsafe {
+        let range = document.Range(position, position)?;
+        range.StartOf(tomParagraph.0, tomMove.0)?;
+        let start = range.GetStart()?;
+        range.SetRange(start, limit)?;
+        let mut lead = range.GetText()?.to_vec();
+        let end = lead.iter().position(|u| !is_blank(*u));
+        lead.truncate(end.unwrap_or(lead.len()));
+        Ok((start, lead))
+    }
+}
+
+fn is_blank(unit: u16) -> bool {
+    unit == u16::from(b' ') || unit == u16::from(b'\t')
+}
+
+/// Salto de línea que repite la sangría de la línea actual.
+fn new_line(hwnd: HWND) {
+    // SAFETY: consulta sin efectos sobre una ventana propia.
+    if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_READONLY != 0 {
+        return;
+    }
+    let lead = text_document(hwnd)
+        // SAFETY: objetos COM del hilo de interfaz.
+        .and_then(|document| unsafe {
+            let caret = document.GetSelection()?.GetStart()?;
+            leading_whitespace(&document, caret, caret)
+        })
+        .map_or_else(|_| Vec::new(), |(_, lead)| lead);
+    insert_plain(hwnd, &[&[CR], lead.as_slice()].concat());
+}
+
+/// Extremo fijo y extremo que se mueve de la selección.
+fn selection_ends(selection: &ITextSelection) -> Result<(i32, i32)> {
+    // SAFETY: objeto COM del hilo de interfaz.
+    unsafe {
+        let (low, high) = (selection.GetStart()?, selection.GetEnd()?);
+        let start_active = selection.GetFlags()? & tomSelStartActive.0 != 0;
+        Ok(if start_active {
+            (high, low)
+        } else {
+            (low, high)
+        })
+    }
+}
+
+/// Mayús+Fin sin el salto de línea, que RichEdit sí incluiría y acabaría en
+/// lo copiado. Devuelve `false` si algo falla y debe actuar el control.
+fn select_to_line_end(hwnd: HWND) -> bool {
+    let select = || -> Result<()> {
+        let document = text_document(hwnd)?;
+        // SAFETY: objetos COM del hilo de interfaz.
+        unsafe {
+            let selection = document.GetSelection()?;
+            let (anchor, caret) = selection_ends(&selection)?;
+            let line = document.Range(caret, caret)?;
+            line.Expand(tomParagraph.0)?;
+            let ends_in_break = line.GetText()?.last() == Some(&CR);
+            let end = line.GetEnd()? - i32::from(ends_in_break);
+            selection.SetRange(anchor, end)?;
+            selection.ScrollIntoView(tomEnd.0)
+        }
+    };
+    select().is_ok()
+}
+
+/// Inicio va al primer carácter escrito y, si ya está ahí, al principio de la
+/// línea. Devuelve `false` si no hay sangría y basta el comportamiento nativo.
+fn smart_home(hwnd: HWND, extend: bool) -> bool {
+    let jump = || -> Result<bool> {
+        let document = text_document(hwnd)?;
+        // SAFETY: objetos COM del hilo de interfaz.
+        unsafe {
+            let selection = document.GetSelection()?;
+            let (anchor, caret) = selection_ends(&selection)?;
+            let line = document.Range(caret, caret)?;
+            line.Expand(tomParagraph.0)?;
+            let (start, lead) = leading_whitespace(&document, caret, line.GetEnd()?)?;
+            let text = start + lead.len() as i32;
+            line.SetRange(text, text + 1)?;
+            let next = line.GetText()?.to_vec();
+            // Una línea con solo espacios no tiene primer carácter escrito.
+            if lead.is_empty() || next.first().is_none_or(|&u| u == CR) {
+                return Ok(false);
+            }
+            let target = if caret == text { start } else { text };
+            selection.SetRange(if extend { anchor } else { target }, target)?;
+            selection.ScrollIntoView(tomStart.0)?;
+        }
+        Ok(true)
+    };
+    jump().unwrap_or(false)
+}
+
+fn is_down(key: VIRTUAL_KEY) -> bool {
+    // SAFETY: consulta sin efectos.
+    unsafe { GetKeyState(i32::from(key.0)) < 0 }
+}
+
+/// Impide que los atajos propios de RichEdit alteren un archivo de código:
+/// formato, sobrescritura, saltos de línea blandos y pegado con formato.
+unsafe extern "system" fn plain_text_keys(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    let handled = match message {
+        WM_PASTE => {
+            paste_plain(hwnd);
+            true
+        }
+        WM_KEYDOWN => {
+            let key = VIRTUAL_KEY(wparam.0 as u16);
+            let (ctrl, shift, alt) = (is_down(VK_CONTROL), is_down(VK_SHIFT), is_down(VK_MENU));
+            // AltGr llega como Ctrl+Alt y escribe signos como { } [ ] \ @.
+            if ctrl && !alt {
+                !matches!(
+                    key,
+                    VK_LEFT
+                        | VK_RIGHT
+                        | VK_UP
+                        | VK_DOWN
+                        | VK_HOME
+                        | VK_END
+                        | VK_PRIOR
+                        | VK_NEXT
+                        | VK_BACK
+                        | VK_DELETE
+                        | VK_INSERT
+                        | VK_CONTROL
+                        | VK_SHIFT
+                )
+            } else if key == VK_INSERT {
+                // Insert es tecla de NVDA; no debe activar la sobrescritura.
+                if shift {
+                    paste_plain(hwnd);
+                }
+                true
+            } else if key == VK_RETURN && !alt {
+                // Con o sin Mayús: RichEdit pondría un tabulador vertical.
+                new_line(hwnd);
+                true
+            } else {
+                !alt && ((key == VK_HOME && smart_home(hwnd, shift))
+                    || (key == VK_END && shift && select_to_line_end(hwnd)))
+            }
+        }
+        WM_CHAR => match wparam.0 as u32 {
+            // Intro ya se atendió en WM_KEYDOWN.
+            0x08 | 0x09 => false,
+            code => code < 0x20 || code == 0x7F,
+        },
+        // Alt+X convertiría un código hexadecimal en carácter.
+        WM_SYSKEYDOWN => wparam.0 == usize::from(b'X'),
+        _ => false,
+    };
+    if handled {
+        return LRESULT(0);
+    }
+    // SAFETY: se reenvía el mensaje sin modificar.
+    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+}
+
+/// Rectángulo cliente de una ventana.
+pub fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` vive durante la llamada.
+    let _ = unsafe { GetClientRect(hwnd, &mut rect) };
+    (rect.right, rect.bottom)
+}

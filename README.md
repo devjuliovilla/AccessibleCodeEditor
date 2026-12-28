@@ -1,0 +1,115 @@
+# AccessibleCodeEditor
+
+Editor de código nativo para Windows 11, escrito en Rust. Es ligero, funciona sin conexión y sin cuenta, y está pensado para usarse con el lector de pantalla NVDA.
+
+Estado: la prueba de concepto está terminada y aprobada tras probarla a mano con NVDA y Narrador. El MVP está en desarrollo. Falta la revisión con Accessibility Insights, así que todavía no se declara accesibilidad completa.
+
+Las decisiones técnicas y las mediciones están en docs/decisiones.md.
+
+---
+
+# Uso
+
+Después de compilar, el programa queda en target/release/accessible-code-editor.exe. Se puede abrir solo o con la ruta de un archivo como argumento.
+
+## Atajos de archivo
+
+Ctrl+N crea un documento nuevo.
+
+Ctrl+O abre un archivo.
+
+Ctrl+S guarda.
+
+Ctrl+Mayús+S guarda con otro nombre.
+
+Ctrl+W o Ctrl+F4 cierran el documento.
+
+Alt+F4 sale del programa.
+
+## Atajos de edición
+
+Ctrl+Z deshace y Ctrl+Y rehace.
+
+Ctrl+X corta, Ctrl+C copia y Ctrl+V pega.
+
+Ctrl+A selecciona todo.
+
+## Atajos de navegación
+
+Inicio va a la primera letra escrita de la línea. Si ya estás ahí, va al principio de la línea.
+
+Ctrl+Inicio va al principio del documento y Ctrl+Fin al final.
+
+F9 dice la posición y el estado del documento.
+
+Alt o F10 abren los menús.
+
+## Color
+
+El color se activa o desactiva en el menú Ver. Si Windows está en alto contraste, empieza desactivado.
+
+Está probado con C#, JavaScript, JSON y Rust. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable. TypeScript y PowerShell todavía no tienen color.
+
+---
+
+# Archivos admitidos
+
+Abre UTF-8 con y sin BOM, y UTF-16 LE y BE con BOM. Al guardar conserva la codificación y los saltos de línea CRLF, LF o CR.
+
+Si un archivo mezcla saltos de línea, lo abre y pide una decisión antes de guardar.
+
+Para no dañarlos, no abre archivos binarios, otras codificaciones como Windows-1252 ni archivos con los caracteres U+0007, U+2028 o U+2029.
+
+---
+
+# Compilar
+
+Hace falta Windows 11 x64, Rust para MSVC y, en Visual Studio o en sus Build Tools, el compilador de C++ x64 y el SDK de Windows 11. El archivo rust-toolchain.toml fija la versión de Rust y rustup la descarga sola.
+
+Instalar Rust:
+
+winget install --id Rustlang.Rustup -e
+
+Compilar:
+
+cargo build --release
+
+Ejecutar las pruebas:
+
+cargo test
+
+Revisar el formato:
+
+cargo fmt --check
+
+Revisar el código:
+
+cargo clippy --all-targets -- -D warnings
+
+Medir arranque, memoria y respuesta del teclado:
+
+cargo test --release --test app -- --ignored --nocapture --test-threads=1
+
+Las pruebas del programa completo usan un escritorio de Windows aparte. No muestran ventanas ni interrumpen al lector de pantalla, aunque algunos sonidos de Windows sí pueden oírse.
+
+---
+
+# Ramas
+
+main contiene las versiones aprobadas.
+
+develop reúne el trabajo de la siguiente versión.
+
+Cada parte se desarrolla en su propia rama feature y pasa a develop después de probarla con NVDA.
+
+---
+
+# Límites conocidos
+
+El control de texto divide en varias filas las líneas de más de unos 13 000 caracteres. F9 sigue diciendo la línea real.
+
+Al final de una línea, NVDA en español dice retorno de carro. Es el nombre del salto de línea, no un carácter añadido al archivo.
+
+Guardar un archivo que tiene varios enlaces duros separa el que se guarda de los demás.
+
+En unidades de red no se garantiza que la sustitución del archivo sea atómica.

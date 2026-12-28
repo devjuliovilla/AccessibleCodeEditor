@@ -1,0 +1,5 @@
+﻿{
+  "nombre": "José",
+  "activo": true,
+  "valores": [1, 2.5, null]
+}

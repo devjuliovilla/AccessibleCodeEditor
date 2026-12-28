@@ -1,0 +1,647 @@
+//! Pruebas del programa completo en un escritorio de Windows aparte: no
+//! muestran ventanas ni interfieren con el lector de pantalla en uso.
+
+use std::cell::Cell;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use accessible_code_editor::app::command;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, SetThreadDesktop,
+};
+use windows::Win32::System::Threading::{
+    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
+};
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
+
+const TDM_CLICK_BUTTON: u32 = WM_USER + 102;
+const GENERIC_ALL: u32 = 0x1000_0000;
+const WAIT: Duration = Duration::from_secs(10);
+const CANCEL: usize = 2;
+const FIRST: usize = 1001;
+const SECOND: usize = 1002;
+const THIRD: usize = 1003;
+
+struct App {
+    process: PROCESS_INFORMATION,
+    desktop: HDESK,
+    window: Cell<HWND>,
+}
+
+impl App {
+    fn launch(path: Option<&Path>) -> Self {
+        // Cada prueba corre en su hilo, que se une a su propio escritorio.
+        let name = format!(
+            "ace-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(['(', ')'], "");
+        let desktop = unsafe {
+            CreateDesktopW(
+                &HSTRING::from(&name),
+                None,
+                None,
+                DESKTOP_CONTROL_FLAGS(0),
+                GENERIC_ALL,
+                None,
+            )
+        }
+        .unwrap();
+        let _ = unsafe { SetThreadDesktop(desktop) };
+        let exe = env!("CARGO_BIN_EXE_accessible-code-editor");
+        let argument = path.map_or(String::new(), |p| format!(" \"{}\"", p.display()));
+        let mut line: Vec<u16> = format!("\"{exe}\"{argument}\0").encode_utf16().collect();
+        let mut desktop_name: Vec<u16> = format!("{name}\0").encode_utf16().collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_name.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                None,
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                None,
+                &startup,
+                &mut process,
+            )
+        }
+        .unwrap();
+        Self {
+            process,
+            desktop,
+            window: Cell::default(),
+        }
+    }
+
+    fn start(path: Option<&Path>) -> Self {
+        let app = Self::launch(path);
+        app.wait_window();
+        app
+    }
+
+    /// Arranque que muestra un aviso antes que la ventana principal.
+    fn start_with_dialog(path: &Path) -> Self {
+        let app = Self::launch(Some(path));
+        app.answer(CANCEL);
+        app.wait_window();
+        app
+    }
+
+    fn wait_window(&self) {
+        self.window
+            .set(self.wait_for("ventana", || self.find("AccessibleCodeEditorWindow")));
+    }
+
+    fn windows(&self) -> Vec<HWND> {
+        unsafe extern "system" fn collect(hwnd: HWND, list: LPARAM) -> BOOL {
+            unsafe { (*(list.0 as *mut Vec<HWND>)).push(hwnd) };
+            true.into()
+        }
+        let mut all: Vec<HWND> = Vec::new();
+        let _ = unsafe {
+            EnumDesktopWindows(
+                Some(self.desktop),
+                Some(collect),
+                LPARAM(&raw mut all as isize),
+            )
+        };
+        all.retain(|&h| {
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+            pid == self.process.dwProcessId && unsafe { IsWindowVisible(h) }.as_bool()
+        });
+        all
+    }
+
+    fn find(&self, class: &str) -> Option<HWND> {
+        self.windows().into_iter().find(|&h| {
+            let mut name = [0; 64];
+            let n = unsafe { GetClassNameW(h, &mut name) } as usize;
+            String::from_utf16_lossy(&name[..n]) == class
+        })
+    }
+
+    fn wait_for<T>(&self, what: &str, check: impl Fn() -> Option<T>) -> T {
+        let start = Instant::now();
+        loop {
+            if let Some(value) = check() {
+                return value;
+            }
+            assert!(start.elapsed() < WAIT, "tiempo agotado: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn title(&self) -> String {
+        let mut text = [0; 512];
+        let n = unsafe { GetWindowTextW(self.window.get(), &mut text) } as usize;
+        String::from_utf16_lossy(&text[..n])
+    }
+
+    fn wait_title(&self, expected: &str) {
+        let expected = format!("{expected} - AccessibleCodeEditor");
+        self.wait_for(&format!("título {expected}, hay {}", self.title()), || {
+            (self.title() == expected).then_some(())
+        });
+    }
+
+    fn editor(&self) -> HWND {
+        unsafe { FindWindowExW(Some(self.window.get()), None, w!("RICHEDIT50W"), None) }.unwrap()
+    }
+
+    fn command(&self, id: u16) {
+        unsafe {
+            PostMessageW(
+                Some(self.window.get()),
+                WM_COMMAND,
+                WPARAM(id.into()),
+                LPARAM(0),
+            )
+        }
+        .unwrap();
+    }
+
+    fn type_text(&self, text: &str) {
+        for unit in text.encode_utf16() {
+            unsafe {
+                SendMessageW(
+                    self.editor(),
+                    WM_CHAR,
+                    Some(WPARAM(unit.into())),
+                    Some(LPARAM(1)),
+                )
+            };
+        }
+    }
+
+    fn color_checked(&self) -> bool {
+        let menu = unsafe { GetMenu(self.window.get()) };
+        let state = unsafe { GetMenuState(menu, command::COLOR.into(), MF_BYCOMMAND) };
+        state & MF_CHECKED.0 != 0
+    }
+
+    /// Activa el color aunque Windows esté en alto contraste.
+    fn enable_color(&self) {
+        // El menú se actualiza al abrirse.
+        let refresh = || unsafe {
+            SendMessageW(self.window.get(), WM_INITMENUPOPUP, None, None);
+        };
+        refresh();
+        if !self.color_checked() {
+            self.command(command::COLOR);
+            self.wait_for("color activado", || {
+                refresh();
+                self.color_checked().then_some(())
+            });
+        }
+    }
+
+    /// Modelo de texto a través de otro proceso, igual que NVDA.
+    fn text_model(&self) -> ITextDocument {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let mut raw = std::ptr::null_mut();
+            AccessibleObjectFromWindow(
+                self.editor(),
+                OBJID_NATIVEOM.0 as u32,
+                &ITextDocument::IID,
+                &mut raw,
+            )
+            .unwrap();
+            ITextDocument::from_raw(raw)
+        }
+    }
+
+    fn color_at(&self, position: i32) -> i32 {
+        let range = unsafe { self.text_model().Range(position, position + 1) }.unwrap();
+        unsafe { range.GetFont().unwrap().GetForeColor() }.unwrap()
+    }
+
+    fn close(&self) {
+        unsafe { PostMessageW(Some(self.window.get()), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    }
+
+    fn dialog(&self) -> HWND {
+        self.wait_for("diálogo", || self.find("#32770"))
+    }
+
+    fn answer(&self, button: usize) {
+        let dialog = self.dialog();
+        unsafe { PostMessageW(Some(dialog), TDM_CLICK_BUTTON, WPARAM(button), LPARAM(0)) }.unwrap();
+        self.wait_for("cierre del diálogo", || {
+            (!unsafe { IsWindow(Some(dialog)) }.as_bool()).then_some(())
+        });
+    }
+
+    fn has_exited(&self, wait: Duration) -> bool {
+        unsafe { WaitForSingleObject(self.process.hProcess, wait.as_millis() as u32) }.0 == 0
+    }
+
+    fn memory(&self) -> PROCESS_MEMORY_COUNTERS_EX {
+        let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = size_of_val(&info) as u32;
+        unsafe {
+            GetProcessMemoryInfo(
+                self.process.hProcess,
+                (&raw mut info).cast::<PROCESS_MEMORY_COUNTERS>(),
+                size,
+            )
+        }
+        .unwrap();
+        info
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = TerminateProcess(self.process.hProcess, 1);
+            let _ = CloseHandle(self.process.hProcess);
+            let _ = CloseHandle(self.process.hThread);
+        }
+    }
+}
+
+fn string(text: &BSTR) -> String {
+    String::from_utf16_lossy(text)
+}
+
+struct TempFile(PathBuf);
+
+impl TempFile {
+    fn new(name: &str, bytes: &[u8]) -> Self {
+        let folder = std::env::temp_dir().join(format!("ace app {} ñ", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join(name);
+        fs::write(&path, bytes).unwrap();
+        Self(path)
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(&self.0).unwrap()
+    }
+}
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_dir(self.0.parent().unwrap());
+    }
+}
+
+#[test]
+fn edit_undo_and_save_track_the_modified_mark() {
+    let file = TempFile::new("editar código.cs", b"class A\n{\n}\n");
+    let app = App::start(Some(&file.0));
+    app.wait_title("editar código.cs");
+    app.type_text("// ñ\t");
+    app.wait_title("*editar código.cs, modificado");
+    app.command(command::UNDO);
+    app.wait_title("editar código.cs");
+    app.command(command::REDO);
+    app.wait_title("*editar código.cs, modificado");
+    app.command(command::SAVE);
+    app.wait_title("editar código.cs");
+    assert_eq!(file.bytes(), "// ñ\tclass A\n{\n}\n".as_bytes());
+    app.command(command::UNDO);
+    app.wait_title("*editar código.cs, modificado");
+    app.command(command::REDO);
+    app.wait_title("editar código.cs");
+}
+
+#[test]
+fn coloring_does_not_mark_the_document() {
+    let line = b"class A { string s = \"x\"; }\n";
+    let file = TempFile::new("color.cs", &line.repeat(500));
+    let app = App::start(Some(&file.0));
+    app.enable_color();
+    // La última palabra clave del archivo: el coloreado llegó al final.
+    let last = (line.len() * 499) as i32;
+    app.wait_for("color aplicado", || {
+        (app.color_at(last) != tomAutoColor.0).then_some(())
+    });
+    app.command(command::COLOR);
+    app.wait_for("color retirado", || {
+        (app.color_at(last) == tomAutoColor.0).then_some(())
+    });
+    app.command(command::COLOR);
+    app.wait_for("color repuesto", || {
+        (app.color_at(last) != tomAutoColor.0).then_some(())
+    });
+    app.wait_title("color.cs");
+    app.close();
+    assert!(app.has_exited(WAIT), "cierra sin preguntar");
+}
+
+#[test]
+fn closing_with_changes_can_cancel_save_or_discard() {
+    let file = TempFile::new("cerrar.cs", b"x\r\n");
+    let app = App::start(Some(&file.0));
+    app.type_text("a");
+    app.close();
+    app.answer(CANCEL);
+    app.wait_title("*cerrar.cs, modificado");
+    assert_eq!(file.bytes(), b"x\r\n");
+    app.close();
+    app.answer(FIRST);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(file.bytes(), b"ax\r\n");
+
+    let app = App::start(Some(&file.0));
+    app.type_text("b");
+    app.close();
+    app.answer(SECOND);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(file.bytes(), b"ax\r\n");
+}
+
+#[test]
+fn external_change_is_never_overwritten_silently() {
+    let file = TempFile::new("externo.cs", b"original");
+    let app = App::start(Some(&file.0));
+    app.type_text("mio ");
+    app.wait_title("*externo.cs, modificado");
+    fs::write(&file.0, b"ajeno").unwrap();
+    app.command(command::SAVE);
+    app.answer(CANCEL);
+    assert_eq!(file.bytes(), b"ajeno");
+    app.wait_title("*externo.cs, modificado");
+    app.command(command::SAVE);
+    app.answer(THIRD);
+    app.wait_title("externo.cs");
+    assert_eq!(file.bytes(), b"mio original");
+    fs::write(&file.0, b"otro").unwrap();
+    app.command(command::SAVE);
+    app.answer(FIRST);
+    app.type_text("z");
+    app.command(command::SAVE);
+    app.wait_title("externo.cs");
+    assert_eq!(file.bytes(), b"zotro");
+}
+
+#[test]
+fn failed_save_keeps_changes_and_does_not_close() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = TempFile::new("bloqueado.cs", b"original");
+    let app = App::start(Some(&file.0));
+    app.type_text("x");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&file.0)
+        .unwrap();
+    app.close();
+    app.answer(FIRST);
+    app.answer(CANCEL);
+    app.wait_title("*bloqueado.cs, modificado");
+    assert!(!app.has_exited(Duration::from_millis(200)));
+    drop(lock);
+    assert_eq!(file.bytes(), b"original");
+    app.command(command::SAVE);
+    app.wait_title("bloqueado.cs");
+    assert_eq!(file.bytes(), b"xoriginal");
+}
+
+#[test]
+fn mixed_line_endings_need_a_decision() {
+    let file = TempFile::new("mixto.txt", b"a\nb\nc\r\n");
+    let app = App::start(Some(&file.0));
+    app.type_text("x");
+    app.command(command::SAVE);
+    app.answer(CANCEL);
+    assert_eq!(file.bytes(), b"a\nb\nc\r\n");
+    app.command(command::SAVE);
+    app.answer(FIRST);
+    app.wait_title("mixto.txt");
+    assert_eq!(file.bytes(), b"xa\nb\nc\n");
+}
+
+#[test]
+fn unsupported_files_are_refused_untouched() {
+    for (name, bytes) in [("bin.dat", &b"a\0b"[..]), ("ansi.txt", b"ni\xF1o")] {
+        let file = TempFile::new(name, bytes);
+        let app = App::start_with_dialog(&file.0);
+        app.wait_title("Sin título");
+        assert_eq!(file.bytes(), bytes);
+    }
+}
+
+#[test]
+fn read_only_file_can_be_read_but_not_edited() {
+    let file = TempFile::new("lectura.cs", b"abc");
+    let set = |value| {
+        let mut permissions = fs::metadata(&file.0).unwrap().permissions();
+        permissions.set_readonly(value);
+        fs::set_permissions(&file.0, permissions).unwrap();
+    };
+    set(true);
+    let app = App::start_with_dialog(&file.0);
+    app.wait_title("lectura.cs, solo lectura");
+    app.type_text("x");
+    std::thread::sleep(Duration::from_millis(100));
+    app.wait_title("lectura.cs, solo lectura");
+    drop(app);
+    set(false);
+    assert_eq!(file.bytes(), b"abc");
+}
+
+#[implement(IUIAutomationNotificationEventHandler)]
+struct Listener(Sender<String>);
+
+impl IUIAutomationNotificationEventHandler_Impl for Listener_Impl {
+    fn HandleNotificationEvent(
+        &self,
+        _sender: Ref<IUIAutomationElement>,
+        _kind: NotificationKind,
+        _processing: NotificationProcessing,
+        text: &BSTR,
+        _activity: &BSTR,
+    ) -> windows::core::Result<()> {
+        let _ = self.0.send(string(text));
+        Ok(())
+    }
+}
+
+fn listen(automation: &IUIAutomation, window: HWND) -> Receiver<String> {
+    let (sender, receiver) = channel();
+    let handler: IUIAutomationNotificationEventHandler = Listener(sender).into();
+    unsafe {
+        let element = automation.ElementFromHandle(window).unwrap();
+        automation
+            .cast::<IUIAutomation5>()
+            .unwrap()
+            .AddNotificationEventHandler(&element, TreeScope_Subtree, None, &handler)
+            .unwrap();
+    }
+    receiver
+}
+
+#[test]
+fn a_screen_reader_can_read_and_hear_the_editor() {
+    let file = TempFile::new("lector.cs", "class Año\n{\n    int x = 1;\n}\n".as_bytes());
+    let app = App::start(Some(&file.0));
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        app.enable_color();
+        let document = app.text_model();
+        let range = document.Range(12, 12).unwrap();
+        range.Expand(tomLine.0).unwrap();
+        assert_eq!(string(&range.GetText().unwrap()), "    int x = 1;\r");
+
+        // Lo que ven Narrador y las herramientas basadas en UIA.
+        let automation: IUIAutomation =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+        let element = automation.ElementFromHandle(app.editor()).unwrap();
+        println!(
+            "UIA: nombre {:?}, tipo {:?}, clase {:?}, proveedor {:?}",
+            element.CurrentName().unwrap(),
+            element.CurrentLocalizedControlType().unwrap(),
+            element.CurrentClassName().unwrap(),
+            element.CurrentProviderDescription().unwrap(),
+        );
+        assert_eq!(string(&element.CurrentName().unwrap()), "Editor de código");
+        assert!(element.CurrentIsKeyboardFocusable().unwrap().as_bool());
+        let pattern: IUIAutomationTextPattern =
+            element.GetCurrentPatternAs(UIA_TextPatternId).unwrap();
+        let text = pattern.DocumentRange().unwrap().GetText(-1).unwrap();
+        assert!(string(&text).starts_with("class Año"));
+
+        std::thread::sleep(Duration::from_millis(1500));
+        let heard = listen(&automation, app.window.get());
+        app.type_text("//");
+        app.command(command::SAVE);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "Guardado lector.cs");
+        // Por el atajo, no por el menú.
+        PostMessageW(Some(app.editor()), WM_KEYDOWN, WPARAM(0x78), LPARAM(1)).unwrap();
+        let report = heard.recv_timeout(WAIT).unwrap();
+        println!("Estado: {report}");
+        assert!(
+            report.contains("línea 1, columna 3, C#, UTF-8, LF"),
+            "{report}"
+        );
+        // Elegido en el menú, el aviso espera a que el menú se cierre.
+        let start = Instant::now();
+        app.command(command::COLOR);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "Color desactivado");
+        assert!(start.elapsed() > Duration::from_millis(300));
+        app.command(command::COLOR);
+        assert_eq!(heard.recv_timeout(WAIT).unwrap(), "Color activado");
+        // Escribir y colorear no deben producir avisos.
+        app.type_text("abc");
+        std::thread::sleep(Duration::from_millis(800));
+        assert!(heard.try_recv().is_err());
+    }
+}
+
+/// `cargo test --release --test app -- --ignored --nocapture --test-threads=1`
+#[test]
+#[ignore = "medición"]
+fn measure_app() {
+    let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
+    let mut starts: Vec<f64> = (0..10)
+        .map(|_| {
+            let start = Instant::now();
+            let app = App::start(None);
+            unsafe { SendMessageW(app.window.get(), WM_NULL, None, None) };
+            start.elapsed().as_secs_f64() * 1000.0
+        })
+        .collect();
+    starts.sort_by(f64::total_cmp);
+    println!(
+        "arranque caliente: mediana {:.0} ms, p95 {:.0} ms",
+        (starts[4] + starts[5]) / 2.0,
+        starts[9]
+    );
+    let app = App::start(None);
+    std::thread::sleep(Duration::from_secs(2));
+    let m = app.memory();
+    println!(
+        "vacía: working set {:.1} MiB, privada {:.1} MiB",
+        mib(m.WorkingSetSize),
+        mib(m.PrivateUsage)
+    );
+    drop(app);
+    let line = "    private int valor = 12345; // comentario \"x\"\r\n";
+    let extreme = "x = 1; ".repeat(1_048_576 / 7);
+    for (name, content) in [
+        ("10 KiB", line.repeat(10 * 1024 / line.len())),
+        ("100 KiB", line.repeat(100 * 1024 / line.len())),
+        ("1 MiB", line.repeat(1_048_576 / line.len())),
+        ("5 MiB", line.repeat(5 * 1_048_576 / line.len())),
+        ("línea única de 1 MiB", extreme),
+    ] {
+        let file = TempFile::new("medir.cs", content.as_bytes());
+        let start = Instant::now();
+        let app = App::start(Some(&file.0));
+        unsafe { SendMessageW(app.window.get(), WM_NULL, None, None) };
+        app.enable_color();
+        let open = start.elapsed().as_millis();
+        let mut keys: Vec<f64> = (0..60)
+            .map(|_| {
+                let start = Instant::now();
+                app.type_text("a");
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                std::thread::sleep(Duration::from_millis(30));
+                elapsed
+            })
+            .collect();
+        keys.sort_by(f64::total_cmp);
+        std::thread::sleep(Duration::from_secs(6));
+        let m = app.memory();
+        println!(
+            "{name}: apertura {open} ms, tecla mediana {:.2} ms, máxima {:.1} ms, \
+             working set {:.1} MiB, privada {:.1} MiB, pico {:.1} MiB",
+            keys[30],
+            keys[59],
+            mib(m.WorkingSetSize),
+            mib(m.PrivateUsage),
+            mib(m.PeakWorkingSetSize)
+        );
+    }
+}
+
+/// `cargo test --release --test app measure_dialog -- --ignored --nocapture`
+#[test]
+#[ignore = "medición"]
+fn measure_dialog_memory() {
+    let app = App::start(None);
+    let show = |moment: &str| {
+        std::thread::sleep(Duration::from_secs(3));
+        let m = app.memory();
+        println!(
+            "{moment}: working set {:.1} MiB, privada {:.1} MiB",
+            m.WorkingSetSize as f64 / 1_048_576.0,
+            m.PrivateUsage as f64 / 1_048_576.0
+        );
+    };
+    show("antes");
+    for round in 1..=3 {
+        app.command(command::OPEN);
+        let dialog = app.dialog();
+        std::thread::sleep(Duration::from_secs(2));
+        unsafe { PostMessageW(Some(dialog), WM_COMMAND, WPARAM(CANCEL), LPARAM(0)) }.unwrap();
+        app.wait_for("cierre", || app.find("#32770").is_none().then_some(()));
+        show(&format!("tras abrir el diálogo {round} veces"));
+    }
+}

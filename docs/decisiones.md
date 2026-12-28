@@ -1,0 +1,101 @@
+# Decisiones técnicas de la POC
+
+Fecha: 28 de diciembre de 2026. La POC se aprobó ese mismo día, después de probarla con NVDA y Narrador.
+
+---
+
+## Control de texto: RichEdit 4.1
+
+Se usa la clase RICHEDIT50W de Msftedit.dll sin renombrarla ni cambiar su proveedor accesible. El código fuente de NVDA 2026.3.3 reconoce esa clase y la lee con el Text Object Model (TOM). Una prueba automática lee el texto por esa misma vía desde otro proceso. Por UIA, el control expone tipo documento y patrón de texto.
+
+EDIT clásico y Scintilla solo se evaluarán si la prueba manual encuentra un bloqueo.
+
+## Problemas de RichEdit encontrados y su solución
+
+Insertar con EM_REPLACESEL interpreta como RTF el texto que empieza así. Por eso se inserta con TOM.
+
+Convierte los caracteres U+0007, U+2028 y U+2029. Tras cargar se compara el texto y, si cambió, no se abre.
+
+Divide las líneas muy largas. Por eso las líneas se cuentan como párrafos.
+
+Insert activa la sobrescritura, y es tecla de NVDA. Se bloquea.
+
+Mayús+Intro inserta un tabulador vertical. Aquí inserta un salto normal.
+
+Tiene atajos de formato propios con Ctrl. Se bloquean, y AltGr sigue funcionando.
+
+## Posiciones
+
+Todo se mide en unidades UTF-16 y cada salto de línea ocupa una, igual que en el control. Así no hay que convertir posiciones. La columna que se anuncia empieza en 1 y cuenta caracteres Unicode; un tabulador cuenta como uno.
+
+## Marca de modificado
+
+Se compara la longitud y una huella del texto con lo guardado. Deshacer hasta ese punto limpia la marca, y el color no la activa.
+
+## Color
+
+Syntect 5.3.0 con fancy-regex, para no depender de la biblioteca C Oniguruma. Analiza en otro hilo y tras editar solo repasa lo necesario. La ventana aplica los colores con rangos TOM, en tramos de unos 6 milisegundos, con el historial de deshacer en pausa. Las pruebas confirman que no cambia texto, selección, desplazamiento, deshacer ni rehacer.
+
+El tema se elige según el fondo de Windows y cada color se ajusta a un contraste mínimo de 4,5 a 1.
+
+## Guardado
+
+Se escribe un temporal en la misma carpeta, se fuerza a disco y se sustituye con ReplaceFileW usando copia de respaldo. Antes se compara el contenido del disco con el que se abrió. Si algo falla, el original y los cambios sin guardar se conservan.
+
+## Avisos
+
+Se usa UiaRaiseNotificationEvent. Lanzarlo con el proveedor que Windows crea para la ventana no llegaba a ningún cliente, así que hay un proveedor mínimo propio, solo para avisos. No hay voz propia.
+
+---
+
+## Dependencias directas
+
+windows y windows-core, versión 0.101.0, con licencia MIT o Apache-2.0.
+
+syntect, versión 5.3.0, con licencia MIT.
+
+Cargo.lock fija también las transitivas. No se ha hecho una auditoría de vulnerabilidades ni de las licencias de cada gramática incluida en syntect; queda pendiente antes de distribuir.
+
+---
+
+## Mediciones
+
+Compilación release, AMD Ryzen 7 250, 32 GB de RAM, color activado, 60 pulsaciones por archivo. Son arranques en caliente; el arranque en frío no se ha medido. NVDA estaba abierto, pero las ventanas de prueba estaban en otro escritorio, así que falta medir con el lector activo sobre el editor.
+
+Arranque: mediana de 63 ms en 10 aperturas y 132 ms la más lenta. El objetivo es menos de 1 segundo.
+
+Memoria en reposo: 16,8 MiB de working set y 2,5 MiB privados. El objetivo es de 20 a 50 MiB de working set.
+
+Tamaño del ejecutable: 2,5 MiB.
+
+### Con archivos abiertos
+
+Archivo de 10 KiB: abre en 78 ms. Cada tecla tarda 0,9 ms de mediana y 1,8 ms como máximo. Usa 29,7 MiB de working set y 14,0 privados.
+
+Archivo de 100 KiB: abre en 83 ms. Cada tecla tarda 0,8 ms de mediana y 1,8 ms como máximo. Usa 30,5 MiB de working set y 14,7 privados.
+
+Archivo de 1 MiB: abre en 193 ms. Cada tecla tarda 1,1 ms de mediana y 5,2 ms como máximo. Usa 34,7 MiB de working set y 19,4 privados, con un pico de 38,2.
+
+Archivo de 5 MiB, sin color por su tamaño: abre en 745 ms. Cada tecla tarda 2,1 ms de mediana y 46,1 ms como máximo. Usa 32,5 MiB de working set y 16,5 privados, con un pico de 61,3.
+
+Una sola línea de 1 MiB: abre en 281 ms. Cada tecla tarda 2,8 ms de mediana y 13,3 ms como máximo. Usa 21,8 MiB de working set y 5,7 privados, con un pico de 26,0.
+
+---
+
+## Correcciones tras la primera prueba con NVDA y Narrador
+
+El propietario completó la prueba el 28 de diciembre de 2026, sin bloqueos de lectura, edición ni guardado.
+
+La consulta de estado pasó de F8 a F9. Ctrl+F4 cierra el documento, igual que Ctrl+W. Intro repite la sangría de la línea. Inicio alterna entre la primera letra escrita y el principio de la línea.
+
+El aviso de una orden elegida en un menú espera medio segundo, porque al cerrarse el menú el lector anuncia el editor y lo cortaba. Confirmado con NVDA.
+
+Mayús+Fin ya no incluye el salto de línea. RichEdit lo añadía a la selección y llegaba a lo copiado.
+
+## Memoria tras usar los diálogos de archivo
+
+En la prueba automática, la ventana vacía ocupa 16,7 MiB de working set y 2,4 MiB privados. Tras abrir y cancelar una vez el diálogo Abrir sube a 64,9 y 17,7 MiB; tras tres veces, a 70,3 y 23,2 MiB. En la sesión real del propietario se vieron 111 y 49 MiB. Los diálogos cargan módulos del Explorador y OneDrive que no se descargan. Queda pendiente decidir si se acepta o se muestran en otro proceso.
+
+## Cierres en pruebas simultáneas
+
+Al crear controles RichEdit desde varios hilos a la vez, el proceso de pruebas falló con acceso inválido a memoria en 8 de 118 ejecuciones. De una en una, no falló en 84. No se identificó la causa exacta. El editor crea un solo control en un solo hilo y no se ha visto el fallo en él. Las pruebas ahora van por turnos. Hay que tenerlo en cuenta en el MVP: todos los controles deben crearse en el hilo de interfaz.
