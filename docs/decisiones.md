@@ -123,3 +123,15 @@ Cada ventana es un proceso aparte. Si una falla, las demás conservan su trabajo
 ## Coste de la búsqueda y las órdenes de línea
 
 Medido el 28 de diciembre de 2026 con el mismo método que la POC. El ejecutable pasó de 2 611 712 a 2 727 424 bytes, unos 113 KiB más. La ventana vacía sigue en 16,8 MiB de working set y 2,4 MiB privados.
+
+## Atajos configurables
+
+Los valores por defecto están en el programa y atajos.json solo guarda lo que la persona cambia. Un atajo elegido en el archivo se retira de la acción que lo tenía por defecto.
+
+El archivo se vuelve a leer al guardar en el editor y al regresar a cualquier ventana. Nunca se sobrescribe si ya existe.
+
+Se añadió serde_json 1.0.157, con licencia MIT o Apache-2.0, para leer el JSON e indicar la línea de un error.
+
+## Desplazar sin mover el cursor
+
+Ctrl+flecha arriba y Ctrl+flecha abajo solo desplazan la vista. Con su configuración por defecto, NVDA deja pasar esas teclas y vuelve a leer la línea del cursor. Si en NVDA se elige otro estilo de párrafo, esas teclas las usa NVDA.

@@ -9,4 +9,5 @@ pub mod form;
 pub mod highlight;
 pub mod lines;
 pub mod search;
+pub mod shortcuts;
 pub mod storage;

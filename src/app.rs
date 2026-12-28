@@ -17,10 +17,7 @@ use windows::Win32::UI::Controls::{
     ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR, SB_SETTEXTW,
     SBARS_SIZEGRIP, STATUSCLASSNAMEW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_F3, VK_F4, VK_F9,
-    VK_OEM_2, VK_UP,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -32,6 +29,7 @@ use crate::form::{self, Field, Form};
 use crate::highlight::{Ack, Batch, Job, Worker};
 use crate::lines::{self, Edit};
 use crate::search::{self, GoToError, Query, Step};
+use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
 
 pub const CLASS_NAME: PCWSTR = w!("AccessibleCodeEditorWindow");
@@ -44,6 +42,7 @@ pub mod command {
     pub const CLOSE: u16 = 105;
     pub const EXIT: u16 = 106;
     pub const NEW_WINDOW: u16 = 107;
+    pub const EDIT_SHORTCUTS: u16 = 108;
     pub const UNDO: u16 = 201;
     pub const REDO: u16 = 202;
     pub const CUT: u16 = 203;
@@ -61,6 +60,8 @@ pub mod command {
     pub const COMMENT: u16 = 215;
     pub const INDENT: u16 = 216;
     pub const OUTDENT: u16 = 217;
+    /// Solo tiene efecto dentro del diálogo Reemplazar.
+    pub const REPLACE_ALL: u16 = 218;
     pub const COLOR: u16 = 301;
     pub const GO_START: u16 = 401;
     pub const GO_END: u16 = 402;
@@ -89,6 +90,7 @@ pub mod field {
 const EDITOR_ID: u16 = 1;
 const STATUS_ID: u16 = 2;
 const WM_BATCHES: u32 = WM_APP + 1;
+const WM_CHECK_SHORTCUTS: u32 = WM_APP + 2;
 const TIMER_HIGHLIGHT: usize = 1;
 const TIMER_PAINT: usize = 2;
 const TIMER_STATUS: usize = 3;
@@ -109,16 +111,11 @@ const MAX_SPOKEN_LINE: usize = 200;
 /// Selección más larga que se propone como texto de búsqueda.
 const MAX_SUGGESTION: usize = 200;
 
-const SHORTCUTS: &str = "Ctrl+N: nuevo\nCtrl+Mayús+N: nueva ventana\nCtrl+O: abrir\nCtrl+S: guardar\n\
-Ctrl+Mayús+S: guardar como\nCtrl+W o Ctrl+F4: cerrar documento\nAlt+F4 o Ctrl+Mayús+W: salir\n\
-Ctrl+Z y Ctrl+Y: deshacer y rehacer\nCtrl+X, Ctrl+C y Ctrl+V: cortar, copiar y pegar\n\
-Ctrl+A: seleccionar todo\n\
-Ctrl+F: buscar\nF3 y Mayús+F3: resultado siguiente y anterior\nCtrl+H: reemplazar\n\
-Ctrl+G: ir a la línea\nAlt+flecha arriba y Alt+flecha abajo: mover la línea\n\
-Alt+Mayús+flecha abajo: duplicar la línea\nCtrl+Mayús+K: eliminar la línea\n\
-Tab y Mayús+Tab con varias líneas: cambiar la sangría\nCtrl+Inicio y Ctrl+Fin: principio y final\n\
-Ctrl+flecha arriba y Ctrl+flecha abajo: desplazar sin mover el cursor\n\
-F9: posición y estado del documento\nAlt o F10: menús";
+/// Teclas que atiende el propio control o Windows y no se pueden cambiar.
+const FIXED_KEYS: &str = "Alt+F4: salir\n\
+Ctrl+Inicio y Ctrl+Fin: principio y final\n\
+Tab y Mayús+Tab con varias líneas: cambiar la sangría\n\
+Alt o F10: menús";
 
 /// Archivo asociado al documento.
 struct FileInfo {
@@ -130,7 +127,11 @@ struct FileInfo {
 struct App {
     hwnd: HWND,
     status: HWND,
-    menu: HMENU,
+    menu: Cell<HMENU>,
+    shortcuts: RefCell<Shortcuts>,
+    accelerators: Cell<HACCEL>,
+    /// Contenido del archivo de atajos en uso; vacío si no existe.
+    shortcuts_file: RefCell<Option<Vec<u8>>>,
     editor: Editor,
     announcer: Announcer,
     /// La orden en curso se eligió en un menú, no con un atajo.
@@ -179,10 +180,11 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
         let _ = ShowWindow(app.hwnd, SW_SHOWDEFAULT);
         let _ = SetFocus(Some(app.editor.hwnd()));
 
-        let accelerators = CreateAcceleratorTableW(&accelerators())?;
+        // Con la ventana ya visible: si el archivo tiene errores, se avisa.
+        let _ = PostMessageW(Some(app.hwnd), WM_CHECK_SHORTCUTS, WPARAM(0), LPARAM(0));
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            if TranslateAcceleratorW(app.hwnd, accelerators, &message) == 0 {
+            if TranslateAcceleratorW(app.hwnd, app.accelerators.get(), &message) == 0 {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -191,108 +193,54 @@ pub fn run(path: Option<PathBuf>) -> Result<()> {
     }
 }
 
-fn accelerators() -> Vec<ACCEL> {
-    let ctrl = FCONTROL | FVIRTKEY;
-    let letter = |flags, key: char, cmd| ACCEL {
-        fVirt: flags,
-        key: key as u16,
-        cmd,
-    };
-    let key = |flags, key: VIRTUAL_KEY, cmd| ACCEL {
-        fVirt: flags,
-        key: key.0,
-        cmd,
-    };
-    vec![
-        letter(ctrl, 'N', command::NEW),
-        letter(ctrl | FSHIFT, 'N', command::NEW_WINDOW),
-        letter(ctrl, 'O', command::OPEN),
-        letter(ctrl, 'S', command::SAVE),
-        letter(ctrl | FSHIFT, 'S', command::SAVE_AS),
-        letter(ctrl, 'W', command::CLOSE),
-        letter(ctrl | FSHIFT, 'W', command::EXIT),
-        key(ctrl, VK_F4, command::CLOSE),
-        letter(ctrl, 'Z', command::UNDO),
-        letter(ctrl, 'Y', command::REDO),
-        letter(ctrl, 'X', command::CUT),
-        letter(ctrl, 'C', command::COPY),
-        letter(ctrl, 'V', command::PASTE),
-        letter(ctrl, 'A', command::SELECT_ALL),
-        letter(ctrl, 'F', command::FIND),
-        letter(ctrl, 'H', command::REPLACE),
-        letter(ctrl, 'G', command::GO_TO_LINE),
-        letter(ctrl | FSHIFT, 'K', command::DELETE_LINE),
-        key(FVIRTKEY, VK_F3, command::FIND_NEXT),
-        key(FVIRTKEY | FSHIFT, VK_F3, command::FIND_PREVIOUS),
-        key(ctrl, VK_UP, command::SCROLL_UP),
-        key(ctrl, VK_DOWN, command::SCROLL_DOWN),
-        key(FVIRTKEY | FALT, VK_UP, command::MOVE_UP),
-        key(FVIRTKEY | FALT, VK_DOWN, command::MOVE_DOWN),
-        key(FVIRTKEY | FALT | FSHIFT, VK_DOWN, command::DUPLICATE),
-        key(ctrl, VK_OEM_2, command::COMMENT),
-        key(FVIRTKEY, VK_F9, command::REPORT),
-    ]
-}
-
-/// Tecla que comparte sitio con la barra del teclado de Estados Unidos, la misma
-/// que usa VS Code. Su letra depende de la distribución.
-fn comment_shortcut() -> String {
-    // SAFETY: consulta sin efectos.
-    let code = unsafe { MapVirtualKeyW(VK_OEM_2.0.into(), MAPVK_VK_TO_CHAR) };
-    // El bit alto marca las teclas muertas.
-    let key = char::from_u32(code & 0x7FFF_FFFF).filter(|c| !c.is_control());
-    format!("Ctrl+{}", key.unwrap_or('/'))
-}
-
 type MenuItem = Option<(u16, &'static str)>;
 
-fn build_menu() -> Result<HMENU> {
+fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
     const FILE: &[MenuItem] = &[
-        Some((command::NEW, "&Nuevo\tCtrl+N")),
-        Some((command::NEW_WINDOW, "Nueva &ventana\tCtrl+Mayús+N")),
-        Some((command::OPEN, "&Abrir…\tCtrl+O")),
-        Some((command::SAVE, "&Guardar\tCtrl+S")),
-        Some((command::SAVE_AS, "Guardar &como…\tCtrl+Mayús+S")),
+        Some((command::NEW, "&Nuevo")),
+        Some((command::NEW_WINDOW, "Nueva &ventana")),
+        Some((command::OPEN, "&Abrir…")),
+        Some((command::SAVE, "&Guardar")),
+        Some((command::SAVE_AS, "Guardar &como…")),
         None,
-        Some((command::CLOSE, "Ce&rrar documento\tCtrl+W o Ctrl+F4")),
-        Some((command::EXIT, "&Salir\tAlt+F4 o Ctrl+Mayús+W")),
+        Some((command::CLOSE, "Ce&rrar documento")),
+        Some((command::EDIT_SHORTCUTS, "&Personalizar atajos")),
+        None,
+        Some((command::EXIT, "&Salir\tAlt+F4")),
     ];
     const EDIT: &[MenuItem] = &[
-        Some((command::UNDO, "&Deshacer\tCtrl+Z")),
-        Some((command::REDO, "&Rehacer\tCtrl+Y")),
+        Some((command::UNDO, "&Deshacer")),
+        Some((command::REDO, "&Rehacer")),
         None,
-        Some((command::CUT, "Cor&tar\tCtrl+X")),
-        Some((command::COPY, "&Copiar\tCtrl+C")),
-        Some((command::PASTE, "&Pegar\tCtrl+V")),
+        Some((command::CUT, "Cor&tar")),
+        Some((command::COPY, "&Copiar")),
+        Some((command::PASTE, "&Pegar")),
         None,
-        Some((command::SELECT_ALL, "&Seleccionar todo\tCtrl+A")),
+        Some((command::SELECT_ALL, "&Seleccionar todo")),
         None,
-        Some((command::FIND, "&Buscar…\tCtrl+F")),
-        Some((command::FIND_NEXT, "Resultado si&guiente\tF3")),
-        Some((command::FIND_PREVIOUS, "Resultado a&nterior\tMayús+F3")),
-        Some((command::REPLACE, "Reempla&zar…\tCtrl+H")),
+        Some((command::FIND, "&Buscar…")),
+        Some((command::FIND_NEXT, "Resultado si&guiente")),
+        Some((command::FIND_PREVIOUS, "Resultado a&nterior")),
+        Some((command::REPLACE, "Reempla&zar…")),
         None,
-        Some((command::MOVE_UP, "Mover línea &arriba\tAlt+Flecha arriba")),
-        Some((command::MOVE_DOWN, "Mover línea aba&jo\tAlt+Flecha abajo")),
-        Some((
-            command::DUPLICATE,
-            "Dup&licar línea\tAlt+Mayús+Flecha abajo",
-        )),
-        Some((command::DELETE_LINE, "El&iminar línea\tCtrl+Mayús+K")),
+        Some((command::MOVE_UP, "Mover línea &arriba")),
+        Some((command::MOVE_DOWN, "Mover línea aba&jo")),
+        Some((command::DUPLICATE, "Dup&licar línea")),
+        Some((command::DELETE_LINE, "El&iminar línea")),
         Some((command::COMMENT, "C&omentar o descomentar")),
         Some((command::INDENT, "A&umentar sangría")),
         Some((command::OUTDENT, "R&educir sangría\tMayús+Tab")),
     ];
     const VIEW: &[MenuItem] = &[Some((command::COLOR, "&Colorear sintaxis"))];
     const NAVIGATE: &[MenuItem] = &[
-        Some((command::GO_TO_LINE, "Ir a la &línea…\tCtrl+G")),
+        Some((command::GO_TO_LINE, "Ir a la &línea…")),
         Some((command::GO_START, "Ir al &principio\tCtrl+Inicio")),
         Some((command::GO_END, "Ir al &final\tCtrl+Fin")),
         None,
-        Some((command::SCROLL_UP, "Desplazar a&rriba\tCtrl+Flecha arriba")),
-        Some((command::SCROLL_DOWN, "Desplazar a&bajo\tCtrl+Flecha abajo")),
+        Some((command::SCROLL_UP, "Desplazar a&rriba")),
+        Some((command::SCROLL_DOWN, "Desplazar a&bajo")),
         None,
-        Some((command::REPORT, "Posición y &estado\tF9")),
+        Some((command::REPORT, "Posición y &estado")),
     ];
     const HELP: &[MenuItem] = &[
         Some((command::SHORTCUTS, "&Atajos de teclado")),
@@ -313,8 +261,10 @@ fn build_menu() -> Result<HMENU> {
                 match item {
                     Some((id, text)) => {
                         let mut text = (*text).to_owned();
-                        if *id == command::COMMENT {
-                            text = format!("{text}\t{}", comment_shortcut());
+                        let keys = shortcuts.label(*id);
+                        if !keys.is_empty() {
+                            text.push_str(if text.contains('\t') { " o " } else { "\t" });
+                            text.push_str(&keys);
                         }
                         AppendMenuW(popup, MF_STRING, usize::from(*id), &HSTRING::from(text))?;
                     }
@@ -374,7 +324,9 @@ impl App {
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             });
-            let menu = build_menu()?;
+            let shortcuts = Shortcuts::default();
+            let menu = build_menu(&shortcuts)?;
+            let accelerators = CreateAcceleratorTableW(&shortcuts.accelerators())?;
             let hwnd = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 CLASS_NAME,
@@ -408,7 +360,10 @@ impl App {
             Ok(Box::new(Self {
                 hwnd,
                 status,
-                menu,
+                menu: Cell::new(menu),
+                shortcuts: RefCell::new(shortcuts),
+                accelerators: Cell::new(accelerators),
+                shortcuts_file: RefCell::new(None),
                 editor,
                 announcer: Announcer::new(hwnd),
                 from_menu: Cell::new(false),
@@ -865,6 +820,7 @@ impl App {
             self.request_highlight();
         }
         self.announce(&format!("Guardado {}", self.display_name()));
+        self.request_shortcuts_check();
         true
     }
 
@@ -905,7 +861,7 @@ impl App {
                 &replacement,
             ));
             buttons.push((field::REPLACE_ONE, "&Reemplazar"));
-            buttons.push((field::REPLACE_ALL, "Reemplazar &todo"));
+            buttons.push((field::REPLACE_ALL, "Reemplazar todo"));
         }
         fields.push(Field::Check(
             "Coincidir &mayúsculas",
@@ -966,7 +922,14 @@ impl App {
         buttons: &[(u16, &str)],
         on_button: &dyn Fn(&Form, u16) -> bool,
     ) {
-        let shown = self.modal(|| form::show(self.hwnd, title, fields, buttons, on_button));
+        let keys = if buttons.iter().any(|b| b.0 == field::REPLACE_ALL) {
+            self.shortcuts
+                .borrow()
+                .accelerators_for(command::REPLACE_ALL, field::REPLACE_ALL)
+        } else {
+            Vec::new()
+        };
+        let shown = self.modal(|| form::show(self.hwnd, title, fields, buttons, &keys, on_button));
         if let Err(e) = shown {
             self.error("No se pudo mostrar el diálogo.", &e.message());
         }
@@ -1072,7 +1035,7 @@ impl App {
                     text => text,
                 },
             ),
-            &[(REPLACE, "&Reemplazar todo"), (CANCEL, "&Cancelar")],
+            &[(REPLACE, "&Reemplazar"), (CANCEL, "&Cancelar")],
         );
         if answer != REPLACE {
             return false;
@@ -1222,6 +1185,98 @@ impl App {
             std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
         if let Err(e) = started {
             self.error("No se pudo abrir otra ventana.", &e.to_string());
+        }
+    }
+
+    // ----- Atajos -----
+
+    fn request_shortcuts_check(&self) {
+        // SAFETY: ventana propia.
+        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CHECK_SHORTCUTS, WPARAM(0), LPARAM(0)) };
+    }
+
+    /// Vuelve a leer el archivo de atajos si su contenido cambió.
+    fn check_shortcuts(&self) {
+        if self.busy.get() {
+            return;
+        }
+        let content = shortcuts::path().and_then(|path| std::fs::read(path).ok());
+        if *self.shortcuts_file.borrow() == content {
+            return;
+        }
+        let (shortcuts, problems) = match &content {
+            None => (Shortcuts::default(), Vec::new()),
+            Some(bytes) => {
+                let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+                Shortcuts::parse(&String::from_utf8_lossy(bytes))
+            }
+        };
+        *self.shortcuts_file.borrow_mut() = content;
+        if let Err(e) = self.use_shortcuts(shortcuts) {
+            self.error("No se pudieron aplicar los atajos.", &e.message());
+        } else if !problems.is_empty() {
+            self.error(
+                "Algunos atajos personalizados tienen errores.",
+                &format!(
+                    "{}\n\nEn esos casos se usan los valores por defecto que estén libres.",
+                    problems.join("\n")
+                ),
+            );
+        }
+    }
+
+    fn use_shortcuts(&self, shortcuts: Shortcuts) -> Result<()> {
+        // SAFETY: el menú y la tabla antiguos se destruyen cuando la ventana
+        // ya usa los nuevos.
+        unsafe {
+            let menu = build_menu(&shortcuts)?;
+            let accelerators = CreateAcceleratorTableW(&shortcuts.accelerators())?;
+            SetMenu(self.hwnd, Some(menu))?;
+            let _ = DestroyMenu(self.menu.replace(menu));
+            let _ = DestroyAcceleratorTable(self.accelerators.replace(accelerators));
+        }
+        *self.shortcuts.borrow_mut() = shortcuts;
+        Ok(())
+    }
+
+    fn show_shortcuts(&self) {
+        let list = {
+            let shortcuts = self.shortcuts.borrow();
+            ACTIONS
+                .iter()
+                .map(|a| (shortcuts.label(a.command), a.title))
+                .filter(|(keys, _)| !keys.is_empty())
+                .map(|(keys, title)| format!("{keys}: {title}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        self.error("Atajos de teclado", &format!("{list}\n{FIXED_KEYS}"));
+    }
+
+    /// Abre el archivo de atajos en otra ventana; si no existe, lo crea con los
+    /// atajos en uso.
+    fn edit_shortcuts(&self) {
+        let open = || -> std::io::Result<()> {
+            let path = shortcuts::path().ok_or(std::io::ErrorKind::NotFound)?;
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => {
+                    let json = self.shortcuts.borrow().to_json();
+                    std::io::Write::write_all(&mut file, json.as_bytes())?;
+                }
+                // Nunca se sobrescribe lo que la persona ya tenga.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            std::process::Command::new(std::env::current_exe()?)
+                .arg(path)
+                .spawn()?;
+            Ok(())
+        };
+        if let Err(e) = open() {
+            self.error("No se pudo abrir el archivo de atajos.", &e.to_string());
         }
     }
 
@@ -1430,7 +1485,8 @@ impl App {
                 self.editor.select(Selection { start: end, end });
             }
             command::REPORT => self.report(),
-            command::SHORTCUTS => self.error("Atajos de teclado", SHORTCUTS),
+            command::SHORTCUTS => self.show_shortcuts(),
+            command::EDIT_SHORTCUTS => self.edit_shortcuts(),
             command::ABOUT => self.error(
                 concat!("AccessibleCodeEditor ", env!("CARGO_PKG_VERSION")),
                 "Editor de código local para Windows. En desarrollo.",
@@ -1443,7 +1499,7 @@ impl App {
         let enable = |id: u16, enabled: bool| {
             let state = if enabled { MF_ENABLED } else { MF_GRAYED };
             // SAFETY: menú de la ventana propia.
-            let _ = unsafe { EnableMenuItem(self.menu, u32::from(id), state) };
+            let _ = unsafe { EnableMenuItem(self.menu.get(), u32::from(id), state) };
         };
         let selection = self.editor.selection();
         let has_selection = selection.start != selection.end;
@@ -1463,7 +1519,7 @@ impl App {
             MF_UNCHECKED
         };
         // SAFETY: menú de la ventana propia.
-        unsafe { CheckMenuItem(self.menu, u32::from(command::COLOR), check.0) };
+        unsafe { CheckMenuItem(self.menu.get(), u32::from(command::COLOR), check.0) };
     }
 
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1502,6 +1558,14 @@ impl App {
                 _ => return None,
             },
             WM_BATCHES => self.receive_batches(),
+            WM_CHECK_SHORTCUTS => self.check_shortcuts(),
+            WM_ACTIVATE => {
+                // Al volver a la ventana, por si se cambiaron los atajos fuera.
+                if wparam.0 as u32 & 0xFFFF != WA_INACTIVE {
+                    self.request_shortcuts_check();
+                }
+                return None;
+            }
             WM_INITMENUPOPUP => self.update_menu(),
             WM_SETFOCUS => {
                 // SAFETY: ventana propia.
@@ -1577,28 +1641,5 @@ unsafe extern "system" fn window_proc(
             return result;
         }
         DefWindowProcW(hwnd, message, wparam, lparam)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shortcuts_are_unique_and_close_as_expected() {
-        let all = accelerators();
-        let find = |flags, key| {
-            let same = |a: &&ACCEL| a.fVirt == flags && a.key == key;
-            let found: Vec<u16> = all.iter().filter(same).map(|a| a.cmd).collect();
-            assert!(found.len() <= 1, "atajo repetido: {found:?}");
-            found.first().copied()
-        };
-        for a in &all {
-            find(a.fVirt, a.key);
-        }
-        let ctrl = FCONTROL | FVIRTKEY;
-        let w = u16::from(b'W');
-        assert_eq!(find(ctrl, w), Some(command::CLOSE));
-        assert_eq!(find(ctrl | FSHIFT, w), Some(command::EXIT));
     }
 }
