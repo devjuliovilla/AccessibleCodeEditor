@@ -10,7 +10,7 @@ Las decisiones técnicas y las mediciones están en docs/decisiones.md.
 
 # Uso
 
-Después de compilar, el programa queda en target/release/accessible-code-editor.exe. Se puede abrir solo o con las rutas de uno o varios archivos como argumentos.
+Después de compilar, el programa queda en target/release/accessible-code-editor.exe. Se puede abrir solo o con las rutas de uno o varios archivos, o de una carpeta, como argumentos.
 
 ## Atajos de archivo
 
@@ -60,9 +60,21 @@ Ctrl+G va a una línea. También acepta línea y columna, por ejemplo 12:5.
 
 Ctrl+Tab o Ctrl+Av Pág van al documento siguiente. Ctrl+Mayús+Tab o Ctrl+Re Pág van al anterior.
 
-F6 lleva a la barra de pestañas. Ahí las flechas cambian de documento, e Intro, Escape o F6 vuelven al texto.
+En la barra de pestañas, a la que se llega con F6, las flechas cambian de documento, e Intro o Escape vuelven al texto.
 
 Cada pestaña conserva su cursor, su selección y su historial de deshacer. Al salir con varios documentos modificados, el editor pregunta por todos a la vez.
+
+## Carpetas
+
+Ctrl+K y después Ctrl+O abren una carpeta. También se puede pasar la carpeta como argumento al abrir el programa.
+
+En el árbol, flecha derecha expande, flecha izquierda contrae e Intro abre el archivo. Escape vuelve al texto.
+
+Ctrl+P abre un archivo por su nombre. Escribe parte del nombre o de la ruta, baja con la flecha a la lista y pulsa Intro. No busca dentro de .git, .vs, node_modules, bin, obj ni target.
+
+Ctrl+Mayús+E va al árbol, Ctrl+B lo muestra o lo oculta y F5 lo actualiza.
+
+F6 pasa por el texto, el árbol y las pestañas.
 
 ## Atajos de navegación
 
@@ -80,7 +92,7 @@ Alt o F10 abren los menús.
 
 En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
 
-Cambia el texto de la derecha, por ejemplo "buscar": "Ctrl+D". Para poner varios atajos, escríbelos entre corchetes y separados por comas. Para quitar uno, deja las comillas vacías. Los cambios se aplican al guardar.
+Cambia el texto de la derecha, por ejemplo "buscar": "Ctrl+D". Para poner varios atajos, escríbelos entre corchetes y separados por comas. Para quitar uno, deja las comillas vacías. Un atajo de dos pasos se escribe seguido, como "Ctrl+K Ctrl+O". Los cambios se aplican al guardar.
 
 Si algo está mal escrito o repetido, el editor lo explica y usa el valor por defecto. Para recuperar todos los atajos originales, borra el archivo.
 

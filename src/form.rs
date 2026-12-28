@@ -5,9 +5,12 @@ use std::cell::Cell;
 use std::ptr::null_mut;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Controls::{BST_CHECKED, CheckDlgButton, IsDlgButtonChecked};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_DOWN};
+use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result};
 
@@ -16,6 +19,10 @@ use crate::announce::Announcer;
 const BUTTON: u16 = 0x80;
 const EDIT: u16 = 0x81;
 const STATIC: u16 = 0x82;
+const LISTBOX: u16 = 0x83;
+const LIST_HEIGHT: i16 = 130;
+const TICK: usize = 1;
+const TICK_MS: u32 = 100;
 /// SS_NOPREFIX: el signo & del texto buscado se muestra tal cual.
 const NO_PREFIX: u32 = 0x80;
 /// Identificador que Windows usa para Escape.
@@ -32,6 +39,18 @@ pub enum Field<'a> {
     Text(&'a str, u16, &'a str),
     /// Etiqueta, identificador y estado inicial.
     Check(&'a str, u16, bool),
+    /// Etiqueta e identificador de una lista que ocupa todo el ancho.
+    List(&'a str, u16),
+}
+
+/// Lo que ocurre en el diálogo. La respuesta indica si debe cerrarse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    Button(u16),
+    /// Cambió el contenido de un campo de texto.
+    Changed(u16),
+    /// Llega varias veces por segundo si el diálogo tiene una lista.
+    Tick,
 }
 
 struct Template(Vec<u16>);
@@ -60,8 +79,8 @@ impl Template {
     }
 }
 
-/// El primer botón es el predeterminado. Se añade Cancelar al final.
-fn template(title: &str, fields: &[Field], buttons: &[(u16, &str)]) -> Vec<u32> {
+/// El primer botón es el predeterminado. Al final se añade el de cerrar.
+fn template(title: &str, fields: &[Field], buttons: &[(u16, &str)], cancel: &str) -> Vec<u32> {
     let mut controls = Template(Vec::new());
     let mut count = 0u16;
     let mut y = MARGIN;
@@ -83,16 +102,22 @@ fn template(title: &str, fields: &[Field], buttons: &[(u16, &str)]) -> Vec<u32> 
                 count += 1;
                 y += 14;
             }
+            Field::List(label, id) => {
+                controls.item(STATIC, 0, 0xFFFF, label, [MARGIN, y, WIDTH - 2 * MARGIN, 9]);
+                y += 11;
+                let look = WS_TABSTOP.0 | WS_BORDER.0 | WS_VSCROLL.0;
+                let style = look | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32;
+                let place = [MARGIN, y, WIDTH - 2 * MARGIN, LIST_HEIGHT];
+                controls.item(LISTBOX, style, *id, "", place);
+                count += 2;
+                y += LIST_HEIGHT + 5;
+            }
         }
     }
     let place = [MARGIN, y, WIDTH - 2 * MARGIN, 18];
     controls.item(STATIC, NO_PREFIX, MESSAGE, "", place);
     y += 22;
-    let all: Vec<_> = buttons
-        .iter()
-        .copied()
-        .chain([(CANCEL, "Cancelar")])
-        .collect();
+    let all: Vec<_> = buttons.iter().copied().chain([(CANCEL, cancel)]).collect();
     // Tres botones por fila.
     for (i, (id, label)) in all.iter().enumerate() {
         let (column, row) = ((i % 3) as i16, (i / 3) as i16);
@@ -160,6 +185,33 @@ impl Form {
         Announcer::new(self.0).say(text);
     }
 
+    pub fn set_list<'t>(&self, id: u16, items: impl Iterator<Item = &'t str>) {
+        self.send(id, WM_SETREDRAW, 0, 0);
+        self.send(id, LB_RESETCONTENT, 0, 0);
+        for item in items {
+            let item = HSTRING::from(item);
+            self.send(id, LB_ADDSTRING, 0, item.as_ptr() as isize);
+        }
+        self.send(id, LB_SETCURSEL, 0, 0);
+        self.send(id, WM_SETREDRAW, 1, 0);
+        // SAFETY: consulta y repintado de una ventana propia.
+        unsafe {
+            if let Ok(list) = GetDlgItem(Some(self.0), id.into()) {
+                let _ = InvalidateRect(Some(list), None, true);
+            }
+        }
+    }
+
+    /// Posición elegida en una lista.
+    pub fn chosen(&self, id: u16) -> Option<usize> {
+        usize::try_from(self.send(id, LB_GETCURSEL, 0, 0)).ok()
+    }
+
+    fn send(&self, id: u16, message: u32, wparam: usize, lparam: isize) -> isize {
+        // SAFETY: cada llamada pasa punteros a datos vivos durante el envío.
+        unsafe { SendDlgItemMessageW(self.0, id.into(), message, WPARAM(wparam), LPARAM(lparam)).0 }
+    }
+
     fn set_text(&self, id: u16, text: &str) {
         // SAFETY: la cadena vive durante la llamada.
         let _ = unsafe { SetDlgItemTextW(self.0, id.into(), &HSTRING::from(text)) };
@@ -168,8 +220,9 @@ impl Form {
 
 struct Session<'a> {
     fields: &'a [Field<'a>],
-    /// Recibe el botón pulsado y devuelve si el diálogo debe cerrarse.
-    on_button: &'a dyn Fn(&Form, u16) -> bool,
+    /// Botón que se pulsa con doble clic en una lista.
+    default: u16,
+    on_event: &'a dyn Fn(&Form, Event) -> bool,
 }
 
 thread_local! {
@@ -236,8 +289,33 @@ pub fn show(
     keys: &[ACCEL],
     on_button: &dyn Fn(&Form, u16) -> bool,
 ) -> Result<()> {
-    let template = template(title, fields, buttons);
-    let session = Session { fields, on_button };
+    show_with(
+        owner,
+        title,
+        fields,
+        buttons,
+        "Cancelar",
+        keys,
+        &|form, event| matches!(event, Event::Button(id) if on_button(form, id)),
+    )
+}
+
+/// Como `show`, pero avisa también de los cambios en los campos.
+pub fn show_with(
+    owner: HWND,
+    title: &str,
+    fields: &[Field],
+    buttons: &[(u16, &str)],
+    cancel: &str,
+    keys: &[ACCEL],
+    on_event: &dyn Fn(&Form, Event) -> bool,
+) -> Result<()> {
+    let template = template(title, fields, buttons, cancel);
+    let session = Session {
+        fields,
+        default: buttons.first().map_or(CANCEL, |b| b.0),
+        on_event,
+    };
     let _keys = Keys::install(keys)?;
     // SAFETY: la plantilla y la sesión viven hasta que se cierra el diálogo.
     let result = unsafe {
@@ -253,6 +331,25 @@ pub fn show(
         return Err(windows::core::Error::from_thread());
     }
     Ok(())
+}
+
+/// Flecha abajo pasa del campo de texto a la lista, y el lector lee el elemento.
+unsafe extern "system" fn arrows_to_list(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    list: usize,
+) -> LRESULT {
+    // SAFETY: la lista pertenece al mismo diálogo.
+    unsafe {
+        if message == WM_KEYDOWN && wparam.0 == usize::from(VK_DOWN.0) {
+            let _ = SetFocus(Some(HWND(list as *mut _)));
+            return LRESULT(0);
+        }
+        DefSubclassProc(hwnd, message, wparam, lparam)
+    }
 }
 
 unsafe extern "system" fn procedure(
@@ -285,7 +382,24 @@ unsafe extern "system" fn procedure(
                             };
                             let _ = CheckDlgButton(hwnd, (*id).into(), state);
                         }
+                        Field::List(..) => {}
                     }
+                }
+                let list = session.fields.iter().find_map(|f| match f {
+                    Field::List(_, id) => GetDlgItem(Some(hwnd), (*id).into()).ok(),
+                    _ => None,
+                });
+                if let Some(list) = list {
+                    SetTimer(Some(hwnd), TICK, TICK_MS, None);
+                    for field in session.fields {
+                        if let Field::Text(_, id, _) = field
+                            && let Ok(edit) = GetDlgItem(Some(hwnd), (*id).into())
+                        {
+                            let target = list.0 as usize;
+                            let _ = SetWindowSubclass(edit, Some(arrows_to_list), 1, target);
+                        }
+                    }
+                    (session.on_event)(&form, Event::Tick);
                 }
                 // Windows enfoca el primer campo y selecciona su contenido.
                 1
@@ -302,9 +416,29 @@ unsafe extern "system" fn procedure(
                     .fields
                     .iter()
                     .any(|f| matches!(f, Field::Check(_, check, _) if *check == id));
-                if !is_field && (id == CANCEL || (session.on_button)(&form, id)) {
+                if !is_field && (id == CANCEL || (session.on_event)(&form, Event::Button(id))) {
                     let _ = EndDialog(hwnd, 0);
                 }
+                1
+            }
+            WM_COMMAND if (wparam.0 >> 16) as u32 == EN_CHANGE => {
+                let id = wparam.0 as u16;
+                let is_text = |f: &Field| matches!(f, Field::Text(_, text, _) if *text == id);
+                if session.fields.iter().any(is_text) {
+                    (session.on_event)(&form, Event::Changed(id));
+                }
+                1
+            }
+            WM_COMMAND if (wparam.0 >> 16) as u32 == LBN_DBLCLK => {
+                let is_list = |f: &Field| matches!(f, Field::List(_, l) if *l == wparam.0 as u16);
+                if session.fields.iter().any(is_list) {
+                    let button = WPARAM(session.default.into());
+                    let _ = PostMessageW(Some(hwnd), WM_COMMAND, button, LPARAM(0));
+                }
+                1
+            }
+            WM_TIMER if wparam.0 == TICK => {
+                (session.on_event)(&form, Event::Tick);
                 1
             }
             _ => 0,

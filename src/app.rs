@@ -3,6 +3,9 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -15,10 +18,13 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::EN_SELCHANGE;
 use windows::Win32::UI::Controls::{
-    ICC_BAR_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, NMHDR,
-    SB_SETTEXTW, SBARS_SIZEGRIP, STATUSCLASSNAMEW, TCN_SELCHANGE,
+    ICC_BAR_CLASSES, ICC_TAB_CLASSES, ICC_TREEVIEW_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, NM_DBLCLK, NMHDR, NMTREEVIEWW, SB_SETTEXTW, SBARS_SIZEGRIP,
+    STATUSCLASSNAMEW, TCN_SELCHANGE, TVN_ITEMEXPANDINGW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -26,13 +32,15 @@ use crate::announce::Announcer;
 use crate::dialogs::{self, CANCEL};
 use crate::document::{self, DecodeError, Fingerprint, Format};
 use crate::editor::{Editor, Selection, client_size};
-use crate::form::{self, Field, Form};
+use crate::files::{self, Found};
+use crate::form::{self, Event, Field, Form};
 use crate::highlight::{Ack, Batch, Job, Worker};
 use crate::lines::{self, Edit};
 use crate::search::{self, GoToError, Query, Step};
 use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
 use crate::tabs::Tabs;
+use crate::tree::{self, Tree};
 
 pub const CLASS_NAME: PCWSTR = w!("AccessibleCodeEditorWindow");
 
@@ -46,6 +54,10 @@ pub mod command {
     pub const NEW_WINDOW: u16 = 107;
     pub const EDIT_SHORTCUTS: u16 = 108;
     pub const REOPEN: u16 = 109;
+    pub const OPEN_FOLDER: u16 = 110;
+    pub const CLOSE_FOLDER: u16 = 111;
+    pub const REFRESH_FOLDER: u16 = 112;
+    pub const QUICK_OPEN: u16 = 113;
     pub const UNDO: u16 = 201;
     pub const REDO: u16 = 202;
     pub const CUT: u16 = 203;
@@ -66,6 +78,7 @@ pub mod command {
     /// Solo tiene efecto dentro del diálogo Reemplazar.
     pub const REPLACE_ALL: u16 = 218;
     pub const COLOR: u16 = 301;
+    pub const TOGGLE_TREE: u16 = 302;
     pub const GO_START: u16 = 401;
     pub const GO_END: u16 = 402;
     pub const REPORT: u16 = 403;
@@ -77,6 +90,12 @@ pub mod command {
     pub const NEXT_REGION: u16 = 409;
     pub const PREVIOUS_REGION: u16 = 410;
     pub const FOCUS_EDITOR: u16 = 411;
+    pub const FOCUS_TREE: u16 = 412;
+    /// Abre lo elegido en el árbol.
+    pub const TREE_OPEN: u16 = 413;
+    /// Primeros pasos de los atajos de dos.
+    pub const PREFIX: u16 = 600;
+    pub const PREFIX_LAST: u16 = 699;
     pub const SHORTCUTS: u16 = 501;
     pub const ABOUT: u16 = 502;
 }
@@ -93,11 +112,22 @@ pub mod field {
     pub const REPLACE_ONE: u16 = 113;
     pub const REPLACE_ALL: u16 = 114;
     pub const GO: u16 = 115;
+    pub const FILTER: u16 = 106;
+    pub const LIST: u16 = 107;
+    pub const OPEN: u16 = 116;
+    pub const CUSTOMIZE: u16 = 117;
 }
 
 const EDITOR_ID: u16 = 1;
 const STATUS_ID: u16 = 2;
 const TABS_ID: u16 = 3;
+const TREE_ID: u16 = 4;
+/// Ancho del árbol, en porcentaje de la ventana.
+const TREE_PERCENT: i32 = 25;
+/// Resultados que se muestran al abrir por nombre.
+const MAX_RESULTS: usize = 200;
+/// Espera tras escribir antes de anunciar los resultados.
+const RESULTS_DELAY: Duration = Duration::from_millis(500);
 const WM_BATCHES: u32 = WM_APP + 1;
 const WM_CHECK_SHORTCUTS: u32 = WM_APP + 2;
 const TIMER_HIGHLIGHT: usize = 1;
@@ -224,6 +254,12 @@ struct App {
     /// Contenido del archivo de atajos en uso; vacío si no existe.
     shortcuts_file: RefCell<Option<Vec<u8>>>,
     tabs: Tabs,
+    tree: Tree,
+    tree_visible: Cell<bool>,
+    /// Dónde estaba el foco al salir de la ventana.
+    last_focus: Cell<HWND>,
+    /// Atajos que completan el primer paso ya pulsado.
+    second_step: Cell<Option<HACCEL>>,
     /// Siempre hay al menos un documento, en el orden de las pestañas.
     docs: RefCell<Vec<Rc<Doc>>>,
     active: RefCell<Rc<Doc>>,
@@ -253,14 +289,18 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
         let _ = InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_BAR_CLASSES | ICC_TAB_CLASSES,
+            dwICC: ICC_BAR_CLASSES | ICC_TAB_CLASSES | ICC_TREEVIEW_CLASSES,
         });
         let app = App::create()?;
         // La ventana solo recibe este puntero mientras `app` sigue vivo.
         SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, &raw const *app as isize);
         for path in paths {
             let path = std::path::absolute(&path).unwrap_or(path);
-            app.load(&path);
+            if path.is_dir() {
+                app.show_folder(&path);
+            } else {
+                app.load(&path);
+            }
         }
         app.activate(app.index_of(&app.doc()));
         let _ = ShowWindow(app.hwnd, SW_SHOWDEFAULT);
@@ -270,7 +310,9 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         let _ = PostMessageW(Some(app.hwnd), WM_CHECK_SHORTCUTS, WPARAM(0), LPARAM(0));
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            if TranslateAcceleratorW(app.hwnd, app.accelerators.get(), &message) == 0 {
+            if !app.translate_second_step(&message)
+                && TranslateAcceleratorW(app.hwnd, app.accelerators.get(), &message) == 0
+            {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
@@ -286,11 +328,15 @@ fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         Some((command::NEW, "&Nuevo")),
         Some((command::NEW_WINDOW, "Nueva &ventana")),
         Some((command::OPEN, "&Abrir…")),
+        Some((command::OPEN_FOLDER, "Abrir carpe&ta…")),
+        Some((command::QUICK_OPEN, "Abrir por n&ombre…")),
+        None,
         Some((command::SAVE, "&Guardar")),
         Some((command::SAVE_AS, "Guardar &como…")),
         None,
         Some((command::CLOSE, "Ce&rrar documento")),
         Some((command::REOPEN, "Rea&brir el último cerrado")),
+        Some((command::CLOSE_FOLDER, "C&errar carpeta")),
         None,
         Some((command::EDIT_SHORTCUTS, "&Personalizar atajos")),
         None,
@@ -319,7 +365,11 @@ fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         Some((command::INDENT, "A&umentar sangría")),
         Some((command::OUTDENT, "R&educir sangría\tMayús+Tab")),
     ];
-    const VIEW: &[MenuItem] = &[Some((command::COLOR, "&Colorear sintaxis"))];
+    const VIEW: &[MenuItem] = &[
+        Some((command::COLOR, "&Colorear sintaxis")),
+        Some((command::TOGGLE_TREE, "Mostrar car&peta")),
+        Some((command::REFRESH_FOLDER, "&Actualizar carpeta")),
+    ];
     const NAVIGATE: &[MenuItem] = &[
         Some((command::GO_TO_LINE, "Ir a la &línea…")),
         Some((command::GO_START, "Ir al &principio\tCtrl+Inicio")),
@@ -330,6 +380,7 @@ fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         None,
         Some((command::NEXT_TAB, "Documento &siguiente")),
         Some((command::PREVIOUS_TAB, "Documento a&nterior")),
+        Some((command::FOCUS_TREE, "Ir a la &carpeta")),
         Some((command::NEXT_REGION, "Cambiar de &zona")),
         None,
         Some((command::REPORT, "Posición y &estado")),
@@ -435,6 +486,8 @@ impl App {
             )?;
             let tabs = Tabs::create(hwnd, TABS_ID)?;
             let _ = name_window(tabs.hwnd(), "Documentos abiertos");
+            let tree = Tree::create(hwnd, TREE_ID)?;
+            let _ = name_window(tree.hwnd(), "Carpeta");
             let blank = Doc::create(hwnd, &[], Format::default(), None)?;
             let blank = Rc::new(blank.ok_or_else(windows::core::Error::empty)?);
             tabs.insert(0, &blank.label());
@@ -460,6 +513,10 @@ impl App {
                 accelerators: Cell::new(accelerators),
                 shortcuts_file: RefCell::new(None),
                 tabs,
+                tree,
+                tree_visible: Cell::new(true),
+                last_focus: Cell::default(),
+                second_step: Cell::new(None),
                 docs: RefCell::new(vec![blank.clone()]),
                 active: RefCell::new(blank),
                 closed: RefCell::default(),
@@ -535,7 +592,10 @@ impl App {
     fn refresh_title(&self) {
         let doc = self.doc();
         let mark = if doc.modified.get() { "*" } else { "" };
-        let title = format!("{mark}{} - AccessibleCodeEditor", doc.label());
+        let folder = self.tree.root().map_or(String::new(), |root| {
+            format!(" - {}", tree::folder_name(&root))
+        });
+        let title = format!("{mark}{}{folder} - AccessibleCodeEditor", doc.label());
         // SAFETY: la cadena vive durante la llamada.
         let _ = unsafe { SetWindowTextW(self.hwnd, &HSTRING::from(title)) };
         self.tabs.rename(self.index_of(&doc), &doc.label());
@@ -611,13 +671,20 @@ impl App {
             let mut rect = Default::default();
             let _ = GetWindowRect(self.status, &mut rect);
             let (width, height) = client_size(self.hwnd);
-            let _ = MoveWindow(self.tabs.hwnd(), 0, 0, width, top, true);
+            let height = (height - (rect.bottom - rect.top)).max(0);
+            let left = if self.has_tree() {
+                width * TREE_PERCENT / 100
+            } else {
+                0
+            };
+            let _ = MoveWindow(self.tree.hwnd(), 0, 0, left, height, true);
+            let _ = MoveWindow(self.tabs.hwnd(), left, 0, width - left, top, true);
             let _ = MoveWindow(
                 self.doc().editor.hwnd(),
-                0,
+                left,
                 top,
-                width,
-                (height - (rect.bottom - rect.top) - top).max(0),
+                width - left,
+                (height - top).max(0),
                 true,
             );
         }
@@ -1057,6 +1124,7 @@ impl App {
             );
             return false;
         };
+        let is_new = !path.exists();
         if let Err(e) = storage::save(path, &bytes) {
             self.save_failed(path, &e);
             return false;
@@ -1081,6 +1149,9 @@ impl App {
         if renamed {
             self.doc().color_reset.set(true);
             self.request_highlight();
+        }
+        if is_new && self.tree.root().is_some_and(|root| path.starts_with(root)) {
+            self.tree.refresh();
         }
         self.announce(&format!("Guardado {}", self.display_name()));
         self.request_shortcuts_check();
@@ -1455,7 +1526,281 @@ impl App {
         }
     }
 
+    // ----- Carpeta -----
+
+    fn has_tree(&self) -> bool {
+        self.tree_visible.get() && self.tree.root().is_some()
+    }
+
+    /// Muestra u oculta el árbol según haya carpeta y preferencia.
+    fn refresh_tree_window(&self) {
+        let show = self.has_tree();
+        // SAFETY: ventanas propias. El foco no se queda en un árbol oculto.
+        unsafe {
+            if !show && GetFocus() == self.tree.hwnd() {
+                let _ = SetFocus(Some(self.doc().editor.hwnd()));
+            }
+            let _ = ShowWindow(self.tree.hwnd(), if show { SW_SHOW } else { SW_HIDE });
+        }
+        self.layout();
+        self.refresh_title();
+    }
+
+    fn show_folder(&self, folder: &Path) -> bool {
+        if let Err(e) = self.tree.open(folder) {
+            self.error("No se pudo abrir la carpeta.", &describe(folder, &e));
+            return false;
+        }
+        self.tree_visible.set(true);
+        self.refresh_tree_window();
+        true
+    }
+
+    fn open_folder(&self) {
+        match self.modal(|| dialogs::open_folder(self.hwnd)) {
+            Ok(Some(folder)) => {
+                if self.show_folder(&folder) {
+                    // SAFETY: ventana propia.
+                    let _ = unsafe { SetFocus(Some(self.tree.hwnd())) };
+                    self.announce_later(&format!("Carpeta {} abierta", tree::folder_name(&folder)));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.error("No se pudo mostrar el diálogo de carpetas.", &e.message()),
+        }
+    }
+
+    fn no_folder(&self) {
+        let keys = self.shortcuts.borrow().label(command::OPEN_FOLDER);
+        let hint = if keys.is_empty() {
+            String::new()
+        } else {
+            format!(". Abre una con {keys}")
+        };
+        self.announce(&format!("No hay ninguna carpeta abierta{hint}"));
+    }
+
+    /// Órdenes que necesitan una carpeta abierta.
+    fn folder_command(&self, id: u16) {
+        if self.tree.root().is_none() {
+            self.no_folder();
+            return;
+        }
+        match id {
+            command::CLOSE_FOLDER => {
+                self.tree.clear();
+                self.refresh_tree_window();
+                self.announce("Carpeta cerrada");
+            }
+            command::REFRESH_FOLDER => {
+                self.tree.refresh();
+                self.announce("Carpeta actualizada");
+            }
+            command::TOGGLE_TREE => {
+                self.tree_visible.set(!self.tree_visible.get());
+                self.refresh_tree_window();
+                self.announce(if self.tree_visible.get() {
+                    "Carpeta visible"
+                } else {
+                    "Carpeta oculta"
+                });
+            }
+            command::FOCUS_TREE => {
+                self.tree_visible.set(true);
+                self.refresh_tree_window();
+                // SAFETY: ventana propia.
+                let _ = unsafe { SetFocus(Some(self.tree.hwnd())) };
+            }
+            _ => self.quick_open(),
+        }
+    }
+
+    fn open_from_tree(&self) {
+        match self.tree.activate() {
+            Ok(Some(path)) => {
+                if self.load(&path) {
+                    self.focus_editor();
+                }
+            }
+            Ok(None) => {}
+            Err(notice) => self.announce(&notice),
+        }
+    }
+
+    fn focus_editor(&self) {
+        // SAFETY: ventana propia.
+        let _ = unsafe { SetFocus(Some(self.doc().editor.hwnd())) };
+    }
+
+    /// Pasa por el texto, el árbol si está visible y las pestañas.
+    fn cycle_region(&self, forward: bool) {
+        let mut regions = vec![self.doc().editor.hwnd()];
+        if self.has_tree() {
+            regions.push(self.tree.hwnd());
+        }
+        regions.push(self.tabs.hwnd());
+        // SAFETY: ventanas propias.
+        unsafe {
+            let focus = GetFocus();
+            let current = regions.iter().position(|&h| h == focus).unwrap_or(0);
+            let step = if forward { 1 } else { regions.len() - 1 };
+            let _ = SetFocus(Some(regions[(current + step) % regions.len()]));
+        }
+    }
+
+    /// Diálogo para abrir un archivo de la carpeta por su nombre. La carpeta se
+    /// recorre en otro hilo para no detener el teclado.
+    fn quick_open(&self) {
+        let Some(root) = self.tree.root() else {
+            return;
+        };
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = channel();
+        let stop = cancelled.clone();
+        let walker = std::thread::Builder::new().spawn(move || {
+            let _ = sender.send(files::walk(&root, &stop));
+        });
+        if let Err(e) = walker {
+            self.error("No se pudo recorrer la carpeta.", &e.to_string());
+            return;
+        }
+        let index: RefCell<Option<(Vec<Found>, bool)>> = RefCell::default();
+        let results: RefCell<Vec<usize>> = RefCell::default();
+        let speak_at: Cell<Option<Instant>> = Cell::default();
+        let chosen: RefCell<Option<PathBuf>> = RefCell::default();
+        let refresh = |form: &Form| {
+            let index = index.borrow();
+            let Some((files, _)) = index.as_ref() else {
+                return;
+            };
+            let query = String::from_utf16_lossy(&form.text(field::FILTER));
+            let found = files::search(files, &query);
+            let labels = found.iter().take(MAX_RESULTS);
+            form.set_list(field::LIST, labels.map(|&i| files[i].label.as_str()));
+            *results.borrow_mut() = found;
+            speak_at.set(Some(Instant::now() + RESULTS_DELAY));
+        };
+        let summary = || {
+            let (index, results) = (index.borrow(), results.borrow());
+            let Some((files, partial)) = index.as_ref() else {
+                return String::new();
+            };
+            let Some(&first) = results.first() else {
+                return "Sin resultados.".into();
+            };
+            let limit = if *partial {
+                " La carpeta es muy grande y faltan archivos."
+            } else {
+                ""
+            };
+            format!(
+                "{}. Primero: {}.{limit}",
+                plural(results.len(), "archivo"),
+                files[first].label
+            )
+        };
+        let on_event = |form: &Form, event| match event {
+            Event::Changed(_) => {
+                refresh(form);
+                false
+            }
+            Event::Tick => {
+                if index.borrow().is_none()
+                    && let Ok(walked) = receiver.try_recv()
+                {
+                    *index.borrow_mut() = Some(walked);
+                    refresh(form);
+                }
+                if speak_at.get().is_some_and(|at| Instant::now() >= at) {
+                    speak_at.set(None);
+                    form.say(&summary());
+                }
+                false
+            }
+            Event::Button(_) => {
+                let (index, results) = (index.borrow(), results.borrow());
+                let Some((files, _)) = index.as_ref() else {
+                    form.say("Todavía se está recorriendo la carpeta.");
+                    return false;
+                };
+                let Some(&i) = form.chosen(field::LIST).and_then(|n| results.get(n)) else {
+                    form.say("Sin resultados.");
+                    return false;
+                };
+                *chosen.borrow_mut() = Some(files[i].path.clone());
+                true
+            }
+        };
+        let shown = self.modal(|| {
+            form::show_with(
+                self.hwnd,
+                "Abrir por nombre",
+                &[
+                    Field::Text("&Nombre del archivo:", field::FILTER, ""),
+                    Field::List("Arc&hivos:", field::LIST),
+                ],
+                &[(field::OPEN, "&Abrir")],
+                "Cancelar",
+                &[],
+                &on_event,
+            )
+        });
+        cancelled.store(true, Ordering::Relaxed);
+        if let Err(e) = shown {
+            self.error("No se pudo mostrar el diálogo.", &e.message());
+        }
+        let path = chosen.take();
+        if let Some(path) = path
+            && self.load(&path)
+        {
+            self.announce_later(&format!("Abierto {}", self.display_name()));
+        }
+    }
+
     // ----- Atajos -----
+
+    /// Atiende la tecla que sigue al primer paso de un atajo de dos.
+    fn translate_second_step(&self, message: &MSG) -> bool {
+        let Some(table) = self.second_step.get() else {
+            return false;
+        };
+        let modifiers = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
+        let is_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+        if !is_key
+            || modifiers
+                .iter()
+                .any(|m| message.wParam.0 == usize::from(m.0))
+        {
+            return false;
+        }
+        self.cancel_second_step(false);
+        // SAFETY: la tabla se destruye después de usarla.
+        let used = unsafe { TranslateAcceleratorW(self.hwnd, table, message) } != 0;
+        let _ = unsafe { DestroyAcceleratorTable(table) };
+        if !used {
+            self.announcer
+                .say("Esa combinación no tiene ninguna acción");
+        }
+        true
+    }
+
+    fn cancel_second_step(&self, destroy: bool) {
+        if let Some(table) = self.second_step.take()
+            && destroy
+        {
+            // SAFETY: tabla creada en `start_second_step` y ya sin uso.
+            let _ = unsafe { DestroyAcceleratorTable(table) };
+        }
+    }
+
+    fn start_second_step(&self, prefix: u16) {
+        self.cancel_second_step(true);
+        let keys = self.shortcuts.borrow().second_step(prefix);
+        // SAFETY: la lista vive durante la llamada.
+        if let Ok(table) = unsafe { CreateAcceleratorTableW(&keys) } {
+            self.second_step.set(Some(table));
+        }
+    }
 
     fn request_shortcuts_check(&self) {
         // SAFETY: ventana propia.
@@ -1482,13 +1827,8 @@ impl App {
         if let Err(e) = self.use_shortcuts(shortcuts) {
             self.error("No se pudieron aplicar los atajos.", &e.message());
         } else if !problems.is_empty() {
-            self.error(
-                "Algunos atajos personalizados tienen errores.",
-                &format!(
-                    "{}\n\nEn esos casos se usan los valores por defecto que estén libres.",
-                    problems.join("\n")
-                ),
-            );
+            let label = "Se usan los valores por defecto que estén libres. &Errores:";
+            self.show_list("Errores en los atajos", label, &problems, &[]);
         }
     }
 
@@ -1514,10 +1854,46 @@ impl App {
                 .map(|a| (shortcuts.label(a.command), a.title))
                 .filter(|(keys, _)| !keys.is_empty())
                 .map(|(keys, title)| format!("{keys}: {title}"))
+                .chain(FIXED_KEYS.lines().map(str::to_owned))
                 .collect::<Vec<_>>()
-                .join("\n")
         };
-        self.error("Atajos de teclado", &format!("{list}\n{FIXED_KEYS}"));
+        let customize = [(field::CUSTOMIZE, "&Personalizar")];
+        if self.show_list("Atajos de teclado", "&Atajos:", &list, &customize) {
+            self.edit_shortcuts();
+        }
+    }
+
+    /// Muestra textos en una lista que se recorre con las flechas, porque un
+    /// aviso largo no se puede leer por partes. Devuelve si se pulsó un botón
+    /// distinto de Cerrar.
+    fn show_list(
+        &self,
+        title: &str,
+        label: &str,
+        items: &[String],
+        buttons: &[(u16, &str)],
+    ) -> bool {
+        let filled = Cell::new(false);
+        let pressed = Cell::new(false);
+        let on_event = |form: &Form, event| match event {
+            Event::Tick if !filled.replace(true) => {
+                form.set_list(field::LIST, items.iter().map(String::as_str));
+                false
+            }
+            Event::Button(_) => {
+                pressed.set(true);
+                true
+            }
+            _ => false,
+        };
+        let shown = self.modal(|| {
+            let fields = [Field::List(label, field::LIST)];
+            form::show_with(self.hwnd, title, &fields, buttons, "Cerrar", &[], &on_event)
+        });
+        if let Err(e) = shown {
+            self.error("No se pudo mostrar la lista.", &e.message());
+        }
+        pressed.get()
     }
 
     /// Abre el archivo de atajos; si no existe, lo crea con los
@@ -1703,18 +2079,18 @@ impl App {
             command::REOPEN => self.reopen(),
             command::NEXT_TAB => self.cycle(true),
             command::PREVIOUS_TAB => self.cycle(false),
-            command::NEXT_REGION | command::PREVIOUS_REGION | command::FOCUS_EDITOR => {
-                // SAFETY: ventanas propias.
-                unsafe {
-                    let on_tabs = GetFocus() == self.tabs.hwnd();
-                    let target = if on_tabs || id == command::FOCUS_EDITOR {
-                        self.doc().editor.hwnd()
-                    } else {
-                        self.tabs.hwnd()
-                    };
-                    let _ = SetFocus(Some(target));
-                }
+            command::NEXT_REGION | command::PREVIOUS_REGION => {
+                self.cycle_region(id == command::NEXT_REGION);
             }
+            command::FOCUS_EDITOR => self.focus_editor(),
+            command::OPEN_FOLDER => self.open_folder(),
+            command::CLOSE_FOLDER
+            | command::REFRESH_FOLDER
+            | command::QUICK_OPEN
+            | command::TOGGLE_TREE
+            | command::FOCUS_TREE => self.folder_command(id),
+            command::TREE_OPEN => self.open_from_tree(),
+            command::PREFIX..=command::PREFIX_LAST => self.start_second_step(id),
             command::OPEN => self.open(),
             command::SAVE => {
                 self.save();
@@ -1802,6 +2178,23 @@ impl App {
         };
         // SAFETY: menú de la ventana propia.
         unsafe { CheckMenuItem(self.menu.get(), u32::from(command::COLOR), check.0) };
+        let has_folder = self.tree.root().is_some();
+        for id in [
+            command::CLOSE_FOLDER,
+            command::REFRESH_FOLDER,
+            command::QUICK_OPEN,
+            command::TOGGLE_TREE,
+            command::FOCUS_TREE,
+        ] {
+            enable(id, has_folder);
+        }
+        let check = if self.has_tree() {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        // SAFETY: menú de la ventana propia.
+        unsafe { CheckMenuItem(self.menu.get(), u32::from(command::TOGGLE_TREE), check.0) };
     }
 
     fn message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
@@ -1821,6 +2214,23 @@ impl App {
             WM_NOTIFY => {
                 // SAFETY: WM_NOTIFY siempre apunta a un NMHDR válido.
                 let header = unsafe { &*(lparam.0 as *const NMHDR) };
+                if header.hwndFrom == self.tree.hwnd() {
+                    if header.code == TVN_ITEMEXPANDINGW {
+                        // SAFETY: este aviso siempre llega con esta estructura.
+                        let info = unsafe { &*(lparam.0 as *const NMTREEVIEWW) };
+                        let item = info.itemNew.hItem;
+                        if let Err(notice) = self.tree.load(item) {
+                            self.announce(&notice);
+                        }
+                        // Con 1 no se expande.
+                        return Some(LRESULT(isize::from(!self.tree.has_children(item))));
+                    }
+                    if header.code == NM_DBLCLK && !self.tree.selected_is_folder() {
+                        self.open_from_tree();
+                        return Some(LRESULT(1));
+                    }
+                    return None;
+                }
                 if header.hwndFrom == self.tabs.hwnd() && header.code == TCN_SELCHANGE {
                     if let Some(index) = self.tabs.selected() {
                         self.activate(index);
@@ -1851,13 +2261,24 @@ impl App {
                 // Al volver a la ventana, por si se cambiaron los atajos fuera.
                 if wparam.0 as u32 & 0xFFFF != WA_INACTIVE {
                     self.request_shortcuts_check();
+                } else {
+                    self.cancel_second_step(true);
+                    // SAFETY: consulta sin efectos.
+                    self.last_focus.set(unsafe { GetFocus() });
                 }
                 return None;
             }
             WM_INITMENUPOPUP => self.update_menu(),
             WM_SETFOCUS => {
-                // SAFETY: ventana propia.
-                let _ = unsafe { SetFocus(Some(self.doc().editor.hwnd())) };
+                // Al volver a la ventana se sigue donde se estaba.
+                let last = self.last_focus.take();
+                let in_tree = last == self.tree.hwnd() && self.has_tree();
+                if in_tree || last == self.tabs.hwnd() {
+                    // SAFETY: ventana propia.
+                    let _ = unsafe { SetFocus(Some(last)) };
+                } else {
+                    self.focus_editor();
+                }
             }
             WM_SIZE => self.layout(),
             WM_DPICHANGED => {

@@ -10,7 +10,8 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FOS_FORCEFILESYSTEM, FileOpenDialog, FileSaveDialog, IFileDialog, SIGDN_FILESYSPATH,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, FileSaveDialog, IFileDialog,
+    SIGDN_FILESYSPATH,
 };
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
@@ -63,6 +64,17 @@ pub fn open_file(owner: HWND) -> Result<Option<PathBuf>> {
     show(&dialog, owner)
 }
 
+/// `None` si la persona cancela.
+pub fn open_folder(owner: HWND) -> Result<Option<PathBuf>> {
+    // SAFETY: COM está inicializado en este hilo por `app::run`.
+    unsafe {
+        let dialog: IFileDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(w!("Abrir carpeta"))?;
+        pick(&dialog, owner)
+    }
+}
+
 /// `None` si la persona cancela. El propio diálogo confirma la sobrescritura.
 pub fn save_file(owner: HWND, current: Option<&Path>) -> Result<Option<PathBuf>> {
     // SAFETY: COM está inicializado en este hilo por `app::run`.
@@ -85,6 +97,13 @@ fn show(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>> {
     unsafe {
         dialog.SetFileTypes(&[filter])?;
         dialog.SetOptions(dialog.GetOptions()? | FOS_FORCEFILESYSTEM)?;
+    }
+    pick(dialog, owner)
+}
+
+fn pick(dialog: &IFileDialog, owner: HWND) -> Result<Option<PathBuf>> {
+    // SAFETY: llamadas COM en el hilo de interfaz; la ruta se libera al copiarla.
+    unsafe {
         if let Err(e) = dialog.Show(Some(owner)) {
             let cancelled = e.code() == ERROR_CANCELLED.to_hresult();
             return if cancelled { Ok(None) } else { Err(e) };

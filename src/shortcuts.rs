@@ -19,28 +19,44 @@ pub struct Chord {
     key: u16,
 }
 
-const fn chord(ctrl: bool, alt: bool, shift: bool, key: VIRTUAL_KEY) -> Chord {
-    Chord {
-        ctrl,
-        alt,
-        shift,
-        key: key.0,
+/// Una combinación, o dos seguidas como Ctrl+K Ctrl+O.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    first: Chord,
+    second: Option<Chord>,
+}
+
+const fn chord(ctrl: bool, alt: bool, shift: bool, key: VIRTUAL_KEY) -> Shortcut {
+    Shortcut {
+        first: Chord {
+            ctrl,
+            alt,
+            shift,
+            key: key.0,
+        },
+        second: None,
     }
 }
-const fn plain(key: VIRTUAL_KEY) -> Chord {
+const fn plain(key: VIRTUAL_KEY) -> Shortcut {
     chord(false, false, false, key)
 }
-const fn shift(key: VIRTUAL_KEY) -> Chord {
+const fn shift(key: VIRTUAL_KEY) -> Shortcut {
     chord(false, false, true, key)
 }
-const fn ctrl(key: VIRTUAL_KEY) -> Chord {
+const fn ctrl(key: VIRTUAL_KEY) -> Shortcut {
     chord(true, false, false, key)
 }
-const fn ctrl_shift(key: VIRTUAL_KEY) -> Chord {
+const fn ctrl_shift(key: VIRTUAL_KEY) -> Shortcut {
     chord(true, false, true, key)
 }
-const fn alt(key: VIRTUAL_KEY) -> Chord {
+const fn alt(key: VIRTUAL_KEY) -> Shortcut {
     chord(false, true, false, key)
+}
+const fn then(first: Shortcut, second: Shortcut) -> Shortcut {
+    Shortcut {
+        first: first.first,
+        second: Some(second.first),
+    }
 }
 
 /// Orden que admite atajos.
@@ -50,14 +66,14 @@ pub struct Action {
     pub name: &'static str,
     /// Descripción para la ayuda.
     pub title: &'static str,
-    defaults: &'static [Chord],
+    defaults: &'static [Shortcut],
 }
 
 const fn action(
     command: u16,
     name: &'static str,
     title: &'static str,
-    defaults: &'static [Chord],
+    defaults: &'static [Shortcut],
 ) -> Action {
     Action {
         command,
@@ -76,6 +92,30 @@ pub const ACTIONS: &[Action] = &[
         &[ctrl_shift(VK_N)],
     ),
     action(command::OPEN, "abrir", "Abrir", &[ctrl(VK_O)]),
+    action(
+        command::OPEN_FOLDER,
+        "abrirCarpeta",
+        "Abrir carpeta",
+        &[then(ctrl(VK_K), ctrl(VK_O))],
+    ),
+    action(
+        command::CLOSE_FOLDER,
+        "cerrarCarpeta",
+        "Cerrar carpeta",
+        &[],
+    ),
+    action(
+        command::REFRESH_FOLDER,
+        "actualizarCarpeta",
+        "Actualizar carpeta",
+        &[plain(VK_F5)],
+    ),
+    action(
+        command::QUICK_OPEN,
+        "abrirPorNombre",
+        "Abrir un archivo de la carpeta por su nombre",
+        &[ctrl(VK_P)],
+    ),
     action(command::SAVE, "guardar", "Guardar", &[ctrl(VK_S)]),
     action(
         command::SAVE_AS,
@@ -193,9 +233,21 @@ pub const ACTIONS: &[Action] = &[
         &[ctrl_shift(VK_TAB), ctrl(VK_PRIOR)],
     ),
     action(
+        command::FOCUS_TREE,
+        "irALaCarpeta",
+        "Ir al árbol de la carpeta",
+        &[ctrl_shift(VK_E)],
+    ),
+    action(
+        command::TOGGLE_TREE,
+        "mostrarCarpeta",
+        "Mostrar u ocultar el árbol de la carpeta",
+        &[ctrl(VK_B)],
+    ),
+    action(
         command::NEXT_REGION,
         "cambiarZona",
-        "Cambiar entre el texto y las pestañas",
+        "Cambiar entre el texto, la carpeta y las pestañas",
         &[plain(VK_F6)],
     ),
     action(
@@ -285,7 +337,7 @@ fn key_name(key: u16) -> String {
 impl Chord {
     /// El error es una explicación para la persona.
     fn parse(text: &str) -> Result<Self, String> {
-        let mut result = plain(VIRTUAL_KEY(0));
+        let mut result = plain(VIRTUAL_KEY(0)).first;
         let mut rest = text.trim();
         // El signo + separa, pero también puede ser la última tecla.
         while let Some((head, tail)) = rest.split_once('+') {
@@ -351,8 +403,47 @@ impl Chord {
     }
 }
 
+impl Shortcut {
+    fn parse(text: &str) -> Result<Self, String> {
+        let error = match Chord::parse(text) {
+            Ok(first) => {
+                return Ok(Self {
+                    first,
+                    second: None,
+                });
+            }
+            Err(e) => e,
+        };
+        // Los nombres de algunas teclas llevan espacios, así que se prueba a
+        // separar por cada uno.
+        for (at, _) in text.char_indices().filter(|(_, c)| c.is_whitespace()) {
+            if let (Ok(first), Ok(second)) = (Chord::parse(&text[..at]), Chord::parse(&text[at..]))
+            {
+                return Ok(Self {
+                    first,
+                    second: Some(second),
+                });
+            }
+        }
+        Err(error)
+    }
+
+    fn label(self) -> String {
+        match self.second {
+            None => self.first.label(),
+            Some(second) => format!("{} {}", self.first.label(), second.label()),
+        }
+    }
+
+    /// No pueden convivir: son iguales o uno es el principio del otro.
+    fn clashes(self, other: Self) -> bool {
+        self.first == other.first
+            && (self.second == other.second || self.second.is_none() || other.second.is_none())
+    }
+}
+
 /// Atajos en uso, en el orden de `ACTIONS`.
-pub struct Shortcuts(Vec<Vec<Chord>>);
+pub struct Shortcuts(Vec<Vec<Shortcut>>);
 
 impl Default for Shortcuts {
     fn default() -> Self {
@@ -387,7 +478,7 @@ impl Shortcuts {
             }
         }
         // Lo que la persona escribió gana a los valores por defecto.
-        let mut chosen: Vec<Option<Vec<Chord>>> = Vec::new();
+        let mut chosen: Vec<Option<Vec<Shortcut>>> = Vec::new();
         for action in ACTIONS {
             chosen.push(entries.get(action.name).and_then(|value| {
                 parse_value(value)
@@ -395,10 +486,10 @@ impl Shortcuts {
                     .ok()
             }));
         }
-        let mut used: Vec<(Chord, &str)> = Vec::new();
+        let mut used: Vec<(Shortcut, &str)> = Vec::new();
         for (action, chords) in ACTIONS.iter().zip(&mut chosen) {
             let Some(chords) = chords else { continue };
-            chords.retain(|&c| match used.iter().find(|(u, _)| *u == c) {
+            chords.retain(|&c| match used.iter().find(|(u, _)| u.clashes(c)) {
                 Some((_, owner)) => {
                     let label = c.label();
                     problems.push(format!(
@@ -416,7 +507,7 @@ impl Shortcuts {
         for (current, chosen) in result.0.iter_mut().zip(chosen) {
             match chosen {
                 Some(chords) => *current = chords,
-                None => current.retain(|c| !used.iter().any(|(u, _)| u == c)),
+                None => current.retain(|c| !used.iter().any(|(u, _)| u.clashes(*c))),
             }
         }
         (result, problems)
@@ -449,33 +540,61 @@ impl Shortcuts {
             .join(" o ")
     }
 
-    fn all(&self) -> impl Iterator<Item = ACCEL> {
-        ACTIONS
-            .iter()
-            .zip(&self.0)
-            .flat_map(|(a, chords)| chords.iter().map(|c| c.accelerator(a.command)))
+    fn all(&self) -> impl Iterator<Item = (u16, Shortcut)> {
+        let pairs = ACTIONS.iter().zip(&self.0);
+        pairs.flat_map(|(a, list)| list.iter().map(|s| (a.command, *s)))
     }
 
-    /// Atajos de la ventana principal.
+    /// Primeros pasos de los atajos de dos, sin repetir.
+    fn prefixes(&self) -> Vec<Chord> {
+        let mut prefixes = Vec::new();
+        for (_, shortcut) in self.all() {
+            if shortcut.second.is_some() && !prefixes.contains(&shortcut.first) {
+                prefixes.push(shortcut.first);
+            }
+        }
+        prefixes
+    }
+
+    /// Atajos de la ventana principal. Los primeros pasos usan órdenes a partir
+    /// de `command::PREFIX`.
     pub fn accelerators(&self) -> Vec<ACCEL> {
+        let single = self
+            .all()
+            .filter(|(id, s)| *id != command::REPLACE_ALL && s.second.is_none())
+            .map(|(id, s)| s.first.accelerator(id));
+        let prefixes = self.prefixes();
+        let first = (command::PREFIX..=command::PREFIX_LAST)
+            .zip(&prefixes)
+            .map(|(id, chord)| chord.accelerator(id));
+        single.chain(first).collect()
+    }
+
+    /// Atajos que completan un primer paso.
+    pub fn second_step(&self, prefix: u16) -> Vec<ACCEL> {
+        let index = usize::from(prefix.saturating_sub(command::PREFIX));
+        let Some(&first) = self.prefixes().get(index) else {
+            return Vec::new();
+        };
         self.all()
-            .filter(|a| a.cmd != command::REPLACE_ALL)
+            .filter(|(_, s)| s.first == first)
+            .filter_map(|(id, s)| Some(s.second?.accelerator(id)))
             .collect()
     }
 
     /// Atajos de una sola orden, con el identificador que pide un diálogo.
     pub fn accelerators_for(&self, command: u16, id: u16) -> Vec<ACCEL> {
         self.all()
-            .filter(|a| a.cmd == command)
-            .map(|a| ACCEL { cmd: id, ..a })
+            .filter(|(c, s)| *c == command && s.second.is_none())
+            .map(|(_, s)| s.first.accelerator(id))
             .collect()
     }
 }
 
 /// Un atajo, una lista de atajos o una lista vacía para quitarlos.
-fn parse_value(value: &Value) -> Result<Vec<Chord>, String> {
+fn parse_value(value: &Value) -> Result<Vec<Shortcut>, String> {
     let one = |value: &Value| match value {
-        Value::String(text) => Chord::parse(text),
+        Value::String(text) => Shortcut::parse(text),
         _ => Err("escribe el atajo entre comillas".into()),
     };
     match value {
@@ -509,9 +628,9 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(read.0, defaults.0);
         // Ningún atajo por defecto se repite ni es inválido.
-        let all: Vec<Chord> = defaults.0.concat();
+        let all: Vec<Shortcut> = defaults.0.concat();
         for (i, c) in all.iter().enumerate() {
-            assert!(!all[..i].contains(c), "{}", c.label());
+            assert!(!all[..i].iter().any(|o| o.clashes(*c)), "{}", c.label());
         }
     }
 
@@ -522,6 +641,7 @@ mod tests {
         assert_eq!(s.label(command::EXIT), "Ctrl+Mayús+W");
         assert_eq!(s.label(command::DUPLICATE), "Alt+Mayús+Flecha abajo");
         assert_eq!(s.label(command::COLOR), "");
+        assert_eq!(s.label(command::OPEN_FOLDER), "Ctrl+K Ctrl+O");
     }
 
     #[test]
@@ -539,6 +659,33 @@ mod tests {
         let (s, _) = Shortcuts::parse(r#"{ "estado": "Ctrl+S" }"#);
         assert_eq!(s.label(command::SAVE), "");
         assert_eq!(s.label(command::REPORT), "Ctrl+S");
+    }
+
+    #[test]
+    fn two_step_shortcuts() {
+        let json = r#"{ "buscar": "Ctrl+Flecha arriba  Ctrl+B", "nuevo": "Ctrl+K F5" }"#;
+        let (s, problems) = Shortcuts::parse(json);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(s.label(command::FIND), "Ctrl+Flecha arriba Ctrl+B");
+        // El primer paso deja de servir por sí solo.
+        assert_eq!(s.label(command::SCROLL_UP), "");
+        let main = s.accelerators();
+        let up = main
+            .iter()
+            .find(|a| a.key == VK_UP.0 && a.fVirt.0 & FCONTROL.0 != 0);
+        let second = s.second_step(up.unwrap().cmd);
+        assert_eq!((second[0].key, second[0].cmd), (VK_B.0, command::FIND));
+        // Ctrl+K inicia dos órdenes distintas.
+        let k: Vec<_> = main
+            .iter()
+            .filter(|a| a.key == VK_K.0 && a.fVirt.0 & FSHIFT.0 == 0)
+            .collect();
+        assert_eq!(k.len(), 1);
+        let second: Vec<_> = s.second_step(k[0].cmd).iter().map(|a| a.cmd).collect();
+        assert_eq!(second, [command::NEW, command::OPEN_FOLDER]);
+        // Un atajo de un paso y otro que empieza igual no pueden convivir.
+        let (_, problems) = Shortcuts::parse(r#"{ "buscar": "Ctrl+K", "nuevo": "Ctrl+K F5" }"#);
+        assert_eq!(problems.len(), 1);
     }
 
     #[test]

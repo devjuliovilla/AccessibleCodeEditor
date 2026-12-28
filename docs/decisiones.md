@@ -153,3 +153,21 @@ Medido el 28 de diciembre de 2026, en caliente. La ventana vacía usa 17,4 MiB d
 Con archivos de 10 KiB coloreados, una pestaña usa 30,2 MiB de working set, cinco usan 30,8 y veinte usan 34,1.
 
 El arranque pasó de 43 a unos 74 ms de mediana. Sigue muy por debajo del objetivo de 1 segundo.
+
+## Carpetas
+
+El árbol es el control TreeView de Windows. Cada carpeta se lee al expandirla y se muestran como máximo 10 000 elementos por carpeta. No hay vigilancia de cambios: el árbol se actualiza con F5 y al guardar un archivo nuevo dentro de la carpeta.
+
+La búsqueda por nombre recorre la carpeta en otro hilo cada vez que se abre el diálogo, con un límite de 100 000 archivos. No sigue vínculos ni uniones, para evitar ciclos. En el árbol, un vínculo se puede expandir porque es una acción explícita.
+
+## Atajos de dos pasos
+
+El primer paso, como Ctrl+K, activa una segunda tabla de atajos para la tecla siguiente. Si esa tecla no completa ningún atajo, se avisa y no se escribe nada. Cambiar de ventana lo cancela.
+
+## Textos largos
+
+Los avisos de Windows leen su texto, pero no permiten recorrerlo. Por eso la lista de atajos y sus errores se muestran en una lista nativa que se recorre con las flechas.
+
+## Mediciones con carpeta
+
+Medido el 28 de diciembre de 2026 con la carpeta de este proyecto. Con el árbol abierto usa 17,6 MiB de working set y 2,5 privados. Después de abrir por nombre, 19,8 y 2,7. La lista de archivos apareció en 58 ms.
