@@ -1,0 +1,10 @@
+servicios:  # Contrae aquí: 8 líneas
+  web:  # Contrae aquí: 4 líneas
+    puerto: 80
+    rutas:  # Contrae aquí: 2 líneas
+      - /inicio
+      - /pedidos
+  datos:  # Contrae aquí: 2 líneas
+    puerto: 1433
+    activo: true
+version: 1

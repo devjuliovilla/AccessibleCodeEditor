@@ -267,3 +267,39 @@ fn unknown_or_broken_files() {
         }
     }
 }
+
+/// Los archivos de `tests/ejemplos/bloques` dicen cuántas líneas se contraen.
+#[test]
+fn examples_say_how_many_lines_they_fold() {
+    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ejemplos/bloques");
+    let mut wrong = Vec::new();
+    let mut files = 0;
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let text = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let blocks = Blocks::of(name, &units).unwrap();
+        let mut start = 0;
+        let mut marks = 0;
+        for (index, line) in text.split('\n').enumerate() {
+            if let Some((_, rest)) = line.split_once("aquí: ") {
+                let expected: usize = rest.split(' ').next().unwrap().parse().unwrap();
+                let hidden = blocks.lines(start);
+                let count = |r: Range<usize>| units[r].iter().filter(|&&u| u == LF).count();
+                let found = hidden.map_or(0, count);
+                if found != expected {
+                    wrong.push(format!("{name}:{}: {expected}, no {found}", index + 1));
+                }
+                marks += 1;
+            }
+            start += line.encode_utf16().count() + 1;
+        }
+        assert!(marks > 0, "{name}");
+        files += 1;
+    }
+    assert!(files > 30);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

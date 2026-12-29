@@ -1,0 +1,14 @@
+@page "/contador"
+
+<section> @* Contrae aquí: 3 líneas *@
+    <p>Total: @total</p>
+    <button @onclick="Sumar">Sumar</button>
+</section>
+
+@code { // Contrae aquí: 6 líneas
+    private int total;
+    private void Sumar()
+    { // Contrae aquí: 3 líneas
+        total++;
+    }
+}

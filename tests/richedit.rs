@@ -844,7 +844,13 @@ fn folding_never_alters_what_is_edited() {
         for line in text.split_inclusive('\r') {
             let end = start + line.len();
             if !editor.is_folded(start) && !editor.is_folded(end) && end < text.len() {
-                assert!(height(&host, start, end) > 8, "paso {step}, línea {start}");
+                let tall = height(&host, start, end);
+                // Falló una vez con el equipo cargado, sin poder repetirlo.
+                assert!(
+                    tall > 8,
+                    "paso {step}, línea {start}, alto {tall}, cursor {place}, después {}, {text:?}",
+                    height(&host, start, end)
+                );
             }
             start = end;
         }

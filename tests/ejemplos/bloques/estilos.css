@@ -1,0 +1,11 @@
+.boton { /* Contrae aquí: 3 líneas */
+  color: white;
+  background: url("llave}.png");
+}
+
+@media print { /* Contrae aquí: 4 líneas */
+  .boton { /* Contrae aquí: 2 líneas */
+    display: none;
+  }
+}
+/* La línea anterior cierra la regla de impresión. */

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<pedidos> <!-- Contrae aquí: 10 líneas -->
+  <pedido numero="1"> <!-- Contrae aquí: 3 líneas -->
+    <cliente>Marta</cliente>
+    <total>10</total>
+  </pedido>
+  <pedido numero="2"> <!-- Contrae aquí: 4 líneas -->
+    <cliente>Diego</cliente>
+    <![CDATA[ </pedido> ]]>
+    <total>20</total>
+  </pedido>
+</pedidos>

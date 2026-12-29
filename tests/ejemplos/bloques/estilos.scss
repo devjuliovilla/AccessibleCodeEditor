@@ -1,0 +1,11 @@
+$color: navy;
+
+.menu { // Contrae aquí: 8 líneas
+  color: $color;
+
+  &:hover { // Contrae aquí: 2 líneas
+    color: black;
+  }
+
+  a { color: inherit; }
+}
