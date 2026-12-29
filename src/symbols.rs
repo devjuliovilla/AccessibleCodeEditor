@@ -1,17 +1,25 @@
-//! Símbolos, definiciones y bloques con tree-sitter. Busca por nombre y por
-//! alcance: no conoce los tipos, así que puede haber varias respuestas.
+//! Símbolos, definiciones y bloques con tree-sitter. `resolve` deduce a qué se
+//! refiere cada nombre; lo que no se puede deducir se busca por nombre.
 //!
 //! Las posiciones son unidades UTF-16, como en el control.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 
 use tree_sitter::{Node, Parser, Tree};
 
-use crate::document::{self, CR};
+use crate::document::CR;
+
+use project::{Declared, Project};
+use resolve::{Answer, Found, Resolver, Type};
+
+mod csharp;
+mod library;
+mod project;
+mod resolve;
+mod script;
 
 const LF: u16 = 0x0A;
 /// Un archivo mayor suele ser generado y se omite al buscar en la carpeta.
@@ -46,7 +54,7 @@ impl Language {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Role {
+pub(crate) enum Role {
     Namespace,
     Type,
     Constructor,
@@ -89,8 +97,6 @@ pub struct Target {
     start: usize,
     /// Va detrás de un punto.
     member: bool,
-    /// Va detrás de `this.` o `base.`.
-    own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,6 +107,8 @@ pub struct Location {
     /// Desde 1.
     pub line: usize,
     pub text: String,
+    /// Falso si solo se sabe que se llama igual.
+    pub certain: bool,
     role_rank: u8,
 }
 
@@ -211,7 +219,15 @@ impl Source {
                 Language::CSharp => csharp_symbol(node, ancestors),
                 _ => script_symbol(node, ancestors),
             };
-            if let Some((kind, role, name)) = found {
+            if let Some((mut kind, mut role, name)) = found {
+                let text = self.string(name);
+                if self.language != Language::CSharp
+                    && role == Role::Constructor
+                    && text != "constructor"
+                {
+                    // La gramática los distingue solo por el nombre.
+                    (kind, role) = ("método", Role::Function);
+                }
                 let scope = scopes.last().map(|s| s.1.clone());
                 let local = match role {
                     Role::Variable => true,
@@ -225,7 +241,7 @@ impl Source {
                 let own = usize::from(!matches!(role, Role::Variable));
                 let parent = parents.len().checked_sub(1 + own).map(|i| parents[i].1);
                 symbols.push(Symbol {
-                    name: self.string(name),
+                    name: text,
                     kind,
                     start: span(name).start,
                     range: span(node),
@@ -268,77 +284,30 @@ impl Source {
             "member_expression" => is_field("property"),
             _ => false,
         };
-        let own = member
-            && parent
-                .and_then(|p| p.child(0))
-                .is_some_and(|first| matches!(self.string(first).as_str(), "this" | "base"));
         Some(Target {
             name: self.string(node),
             start: span(node).start,
             member,
-            own,
         })
     }
 
-    /// Nombre original de algo importado con otro nombre.
-    pub fn imported_name(&self, name: &str) -> Option<String> {
-        let mut original = None;
-        visit(&self.tree, |node, _| {
-            if node.kind() == "import_specifier"
-                && let Some(alias) = node.child_by_field_name("alias")
-                && self.string(alias) == name
-            {
-                original = node.child_by_field_name("name").map(|n| self.string(n));
-            }
-        });
-        original
-    }
-
-    /// Definiciones que el propio archivo deja claras. Vacío si hay que buscar
-    /// en los demás.
-    pub fn local_definitions(&self, target: &Target) -> Vec<Location> {
+    /// Variable, parámetro o función local: el propio archivo basta.
+    pub fn local_definition(&self, target: &Target) -> Option<Location> {
+        if target.member {
+            return None;
+        }
         let symbols = self.symbols();
-        let named = || symbols.iter().filter(|s| s.name == target.name);
-        let at = target.start;
-        let narrowest = |found: Vec<(&Symbol, Range<usize>)>| {
-            let size = found.iter().map(|(_, r)| r.len()).min();
-            let same = found.into_iter().filter(|(_, r)| Some(r.len()) == size);
-            same.map(|(s, _)| self.location(s.start, s.role))
-                .collect::<Vec<_>>()
-        };
-        if !target.member {
-            let locals = named().filter_map(|s| {
-                let scope = s.scope.clone()?;
-                scope.contains(&at).then_some((s, scope))
-            });
-            let found = narrowest(locals.collect());
-            if !found.is_empty() {
-                return found;
-            }
+        let named = symbols.iter().filter(|s| s.name == target.name);
+        let visible = named.filter_map(|s| {
+            let scope = s.scope.as_ref()?;
+            scope.contains(&target.start).then_some((s, scope.len()))
+        });
+        let (symbol, _) = visible.min_by_key(|v| v.1)?;
+        if is_class_wide(&symbols, symbol) {
+            // Un miembro heredado con ese nombre lo tapa.
+            return None;
         }
-        if !target.member || target.own {
-            let siblings = named().filter_map(|s| {
-                if s.scope.is_some() || matches!(s.role, Role::Namespace | Role::Constructor) {
-                    return None;
-                }
-                let range = match s.parent {
-                    Some(parent) if symbols[parent].role != Role::Namespace => {
-                        symbols[parent].range.clone()
-                    }
-                    // Lo declarado en un módulo solo se ve ahí. En C# puede
-                    // haber otra parte del mismo tipo en otro archivo.
-                    _ if self.language != Language::CSharp => 0..self.text.len() + 1,
-                    _ => return None,
-                };
-                range.contains(&at).then_some((s, range))
-            });
-            // Un miembro necesita `this.` en TypeScript y JavaScript.
-            let visible = siblings.filter(|(s, _)| {
-                self.language == Language::CSharp || target.own || s.role != Role::Member
-            });
-            return narrowest(visible.collect());
-        }
-        Vec::new()
+        Some(self.location(symbol.start, symbol.role))
     }
 
     /// El cursor ya está en el nombre de una declaración.
@@ -387,11 +356,15 @@ impl Source {
             return None;
         }
         let symbols = self.symbols();
-        let scopes = symbols.iter().filter(|s| s.name == target.name);
-        let scope = scopes
-            .filter_map(|s| s.scope.clone())
-            .filter(|scope| scope.contains(&target.start))
-            .min_by_key(std::iter::ExactSizeIterator::len)?;
+        let named = symbols.iter().filter(|s| s.name == target.name);
+        let visible = named.filter_map(|s| {
+            let scope = s.scope.clone()?;
+            scope.contains(&target.start).then_some((s, scope))
+        });
+        let (symbol, scope) = visible.min_by_key(|v| v.1.len())?;
+        if is_class_wide(&symbols, symbol) {
+            return None;
+        }
         let mut found = self.references(&target.name);
         found.retain(|l| scope.contains(&l.start));
         Some(found)
@@ -407,6 +380,7 @@ impl Source {
             start,
             line,
             text: text.trim().chars().take(MAX_LINE_TEXT).collect(),
+            certain: true,
             role_rank: match role {
                 Role::Type | Role::Function => 0,
                 _ => 1,
@@ -461,6 +435,12 @@ impl Source {
     }
 }
 
+/// Parámetro de un constructor primario: se ve en toda la clase.
+fn is_class_wide(symbols: &[Symbol], symbol: &Symbol) -> bool {
+    let mut types = symbols.iter().filter(|s| s.role == Role::Type);
+    types.any(|t| symbol.scope.as_ref() == Some(&t.range))
+}
+
 /// Símbolos que contienen la posición, del más cercano al más lejano.
 pub fn context(symbols: &[Symbol], position: usize) -> Vec<&Symbol> {
     let inside = |s: &&Symbol| s.role != Role::Variable && s.range.contains(&position);
@@ -477,6 +457,7 @@ fn is_scope(node: Node, parent: &str) -> bool {
         | "constructor_declaration"
         | "local_function_statement"
         | "lambda_expression"
+        | "query_expression"
         | "anonymous_method_expression"
         | "accessor_declaration"
         | "for_statement"
@@ -569,6 +550,18 @@ fn csharp_symbol<'t>(node: Node<'t>, ancestors: &[Node<'t>]) -> Declaration<'t> 
             let name = node.child_by_field_name("left")?;
             return is_name(name).then_some(("variable", Role::Variable, name));
         }
+        "from_clause" | "recursive_pattern" => ("variable", Role::Variable),
+        // `var (a, b) = …` y `params string[] nombres`.
+        "identifier" => {
+            let parent = ancestors.last()?;
+            return match parent.kind() {
+                "parenthesized_variable_designation" => Some(("variable", Role::Variable, node)),
+                "parameter_list" if parent.child_by_field_name("name") == Some(node) => {
+                    Some(("parámetro", Role::Variable, node))
+                }
+                _ => None,
+            };
+        }
         "implicit_parameter" => return Some(("parámetro", Role::Variable, node)),
         _ => return None,
     };
@@ -598,13 +591,11 @@ fn script_symbol<'t>(node: Node<'t>, ancestors: &[Node<'t>]) -> Declaration<'t> 
         "internal_module" | "module" => named("espacio de nombres", Role::Namespace),
         "method_definition" | "method_signature" | "abstract_method_signature" => {
             let name = node.child_by_field_name("name")?;
-            Some(
-                if name.end_byte() - name.start_byte() == 22 && is_constructor(node, owner) {
-                    ("constructor", Role::Constructor, name)
-                } else {
-                    ("método", Role::Function, name)
-                },
-            )
+            Some(if is_constructor(node, owner) {
+                ("constructor", Role::Constructor, name)
+            } else {
+                ("método", Role::Function, name)
+            })
         }
         "public_field_definition" if holds_function("value") => named("método", Role::Function),
         "public_field_definition" | "property_signature" => named("propiedad", Role::Member),
@@ -641,7 +632,7 @@ fn script_symbol<'t>(node: Node<'t>, ancestors: &[Node<'t>]) -> Declaration<'t> 
     }
 }
 
-/// El nombre mide lo mismo que «constructor»; falta que esté en una clase.
+/// Puede ser un constructor. Quien llama comprueba el nombre.
 fn is_constructor(node: Node, owner: &str) -> bool {
     owner == "class_body"
         && node.child_by_field_name("return_type").is_none()
@@ -652,10 +643,10 @@ fn is_constructor(node: Node, owner: &str) -> bool {
 
 pub struct Request {
     pub search: Search,
-    pub language: Language,
     pub target: Target,
-    /// Nombre que se busca, distinto del escrito si se importó con otro.
-    pub name: String,
+    /// Documento actual, tal como está en la ventana.
+    pub source: Source,
+    pub path: Option<PathBuf>,
 }
 
 #[derive(Debug, Default)]
@@ -665,108 +656,220 @@ pub struct Results {
     pub partial: bool,
     /// Archivos del lenguaje que no se pudieron leer o son demasiado grandes.
     pub skipped: usize,
+    /// El nombre es de este tipo, que no está en la carpeta.
+    pub library: Option<String>,
 }
 
-/// El archivo no se pudo revisar.
-struct Skipped;
-
-/// Busca en varios archivos a la vez. `open` tiene el texto de los que tienen
-/// cambios sin guardar.
+/// Busca en la carpeta. `open` tiene el texto de los documentos con cambios sin
+/// guardar.
 pub fn search(
-    request: &Request,
+    request: Request,
     files: &[PathBuf],
     open: &HashMap<PathBuf, Vec<u16>>,
     cancelled: &AtomicBool,
 ) -> Results {
-    let next = AtomicUsize::new(0);
-    let skipped = AtomicUsize::new(0);
-    let found: Mutex<Vec<Location>> = Mutex::default();
-    let work = || {
-        while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
-            if cancelled.load(Ordering::Relaxed) {
-                return;
-            }
-            let Ok(locations) = search_file(request, path, open.get(path)) else {
-                skipped.fetch_add(1, Ordering::Relaxed);
-                continue;
-            };
-            if !locations.is_empty()
-                && let Ok(mut found) = found.lock()
-            {
-                found.extend(locations);
-            }
-        }
+    let Request {
+        search,
+        target,
+        source,
+        path,
+    } = request;
+    let project = Project::new(files, open, cancelled, path, source);
+    let mut results = Results::default();
+    let answer = {
+        let file = &project.current;
+        let at = target.start * 2;
+        let node = file.root().descendant_for_byte_range(at, at + 2);
+        node.map_or(Answer::Unknown, |n| {
+            Resolver::new(&project).resolve(file, n)
+        })
     };
-    std::thread::scope(|scope| {
-        for _ in 1..THREADS {
-            scope.spawn(work);
+    let mut found = match (search, answer) {
+        (Search::Definitions, Answer::Found(found)) => found.iter().map(locate).collect(),
+        (Search::Definitions, Answer::Library(name)) => {
+            results.library = Some(name);
+            Vec::new()
         }
-        work();
-    });
-    let mut found = found.into_inner().unwrap_or_default();
-    if request.search == Search::Definitions {
-        // Tras un punto interesan los miembros; si no, los tipos y funciones.
-        let is_function = |l: &Location| l.role_rank == 0;
-        if !request.target.member && found.iter().any(is_function) {
-            found.retain(is_function);
-        }
-    }
-    found.sort_by(|a, b| (&a.path, a.start).cmp(&(&b.path, b.start)));
-    let partial = found.len() > MAX_LOCATIONS;
+        (Search::Definitions, Answer::Unknown) => named_definitions(&project, &target),
+        (Search::References, answer) => references(&project, &target, answer),
+    };
+    found.sort_by(|a, b| (!a.certain, &a.path, a.start).cmp(&(!b.certain, &b.path, b.start)));
+    found.dedup();
+    results.partial = found.len() > MAX_LOCATIONS;
     found.truncate(MAX_LOCATIONS);
-    Results {
-        locations: found,
-        partial,
-        skipped: skipped.into_inner(),
+    results.locations = found;
+    results.skipped = project.skipped();
+    results
+}
+
+fn locate(found: &Found) -> Location {
+    Location {
+        path: found.file.path.clone(),
+        ..found.file.source.location(found.start, found.role)
     }
 }
 
-fn search_file(
-    request: &Request,
-    path: &Path,
-    open: Option<&Vec<u16>>,
-) -> Result<Vec<Location>, Skipped> {
-    let language = path
-        .file_name()
-        .and_then(|n| Language::of(&n.to_string_lossy()));
-    let Some(language) = language.filter(|l| l.is_related(request.language)) else {
-        return Ok(Vec::new());
-    };
-    // `None` si no menciona el nombre.
-    let read = || {
-        let size = match std::fs::metadata(path) {
-            Ok(data) => data.len(),
-            // Se borró tras recorrer la carpeta: no falta nada por revisar.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(Skipped),
-        };
-        if size > MAX_FILE_BYTES {
-            return Err(Skipped);
+/// Todo lo que se llama igual, cuando no se puede deducir el tipo.
+fn named_definitions(project: &Project, target: &Target) -> Vec<Location> {
+    let files = project.containing(&[&[&target.name]]);
+    let each = project.each(files.len(), |i| {
+        let file = &files[i];
+        let mut found = file.source.definitions(&target.name);
+        for location in &mut found {
+            location.path.clone_from(&file.path);
+            location.certain = false;
         }
-        let bytes = std::fs::read(path).map_err(|_| Skipped)?;
-        // Casi ningún archivo menciona el nombre: analizar solo los que sí.
-        if std::str::from_utf8(&bytes).is_ok_and(|text| !text.contains(&request.name)) {
-            return Ok(None);
-        }
-        let decoded = document::decode(&bytes).map_err(|_| Skipped)?;
-        Ok(Some(decoded.text))
-    };
-    let source = match open {
-        Some(text) => Source::parse(language, text),
-        None => match read()? {
-            Some(text) => Source::parse(language, &text),
-            None => return Ok(Vec::new()),
-        },
-    };
-    let source = source.ok_or(Skipped)?;
-    let mut found = match request.search {
-        Search::Definitions => source.definitions(&request.name),
-        Search::References => source.references(&request.name),
-    };
-    for location in &mut found {
-        location.path = Some(path.to_path_buf());
+        found
+    });
+    let mut found: Vec<Location> = each.into_iter().flatten().collect();
+    // Tras un punto interesan los miembros; si no, los tipos y funciones.
+    let is_function = |l: &Location| l.role_rank == 0;
+    if !target.member && found.iter().any(is_function) {
+        found.retain(is_function);
     }
-    Ok(found)
+    found
+}
+
+/// Identifica una declaración: archivo y posición.
+type Key = (usize, usize);
+
+/// Lo que se busca al pedir referencias.
+struct Wanted {
+    found: Vec<Found>,
+    keys: HashSet<Key>,
+    /// Tipos al que pertenece y de los que hereda.
+    family: HashSet<Key>,
+    owners: HashSet<Key>,
+}
+
+impl Wanted {
+    fn new(resolver: &Resolver, mut found: Vec<Found>) -> Self {
+        // El constructor cuenta como su clase, y una clase, con todas sus partes.
+        let mut types = Vec::new();
+        for f in &found {
+            let own = match f.role {
+                Role::Constructor => f.owner.clone(),
+                Role::Type => {
+                    let symbols = f.file.symbols.iter();
+                    let index = symbols.into_iter().position(|s| s.start == f.start);
+                    index.map(|symbol| Declared {
+                        file: f.file.clone(),
+                        symbol,
+                    })
+                }
+                _ => None,
+            };
+            types.extend(own.map(|d| resolver.itself(&d)));
+        }
+        for ty in types {
+            if let Type::Named(named) = ty {
+                let parts = resolver.declared(&named);
+                let parts = parts.iter();
+                found.extend(parts.map(|d| resolver.found(&d.file, d.symbol, Vec::new())));
+            }
+        }
+        let owners: Vec<&Declared> = found
+            .iter()
+            .filter(|f| f.role != Role::Constructor)
+            .filter_map(|f| f.owner.as_ref())
+            .collect();
+        Self {
+            keys: found.iter().map(Found::key).collect(),
+            family: owners.iter().flat_map(|d| resolver.family(d)).collect(),
+            owners: owners.iter().map(|d| (d.file.id, d.get().start)).collect(),
+            found,
+        }
+    }
+
+    /// Es lo mismo, o el mismo miembro en una interfaz o una clase base.
+    fn matches(&self, resolver: &Resolver, other: &Found) -> bool {
+        if self.keys.contains(&other.key()) {
+            return true;
+        }
+        let Some(owner) = &other.owner else {
+            return false;
+        };
+        let key = (owner.file.id, owner.get().start);
+        if other.role == Role::Constructor {
+            return self.keys.contains(&key);
+        }
+        if !matches!(other.role, Role::Function | Role::Member) {
+            return false;
+        }
+        // Las sobrecargas de un mismo tipo son métodos distintos.
+        let count = resolver.parameters(other).len();
+        let same = |f: &Found| f.role == other.role && resolver.parameters(f).len() == count;
+        if self.owners.contains(&key) || !self.found.iter().any(same) {
+            return false;
+        }
+        self.family.contains(&key)
+            || resolver
+                .family(owner)
+                .iter()
+                .any(|k| self.owners.contains(k))
+    }
+}
+
+fn references(project: &Project, target: &Target, answer: Answer) -> Vec<Location> {
+    let resolver = Resolver::new(project);
+    let mut names = vec![target.name.clone()];
+    let (wanted, library) = match answer {
+        Answer::Found(found) => {
+            for f in &found {
+                // Pudo importarse con otro nombre.
+                let start = f.start;
+                let node = f
+                    .file
+                    .root()
+                    .descendant_for_byte_range(start * 2, start * 2 + 2);
+                let name = node.map(|n| f.file.text(n));
+                names.extend(name.filter(|n| *n != target.name));
+            }
+            (Some(Wanted::new(&resolver, found)), None)
+        }
+        Answer::Library(name) => (None, Some(name)),
+        Answer::Unknown => (None, None),
+    };
+    names.dedup();
+    let parts: Vec<[&str; 1]> = names.iter().map(|n| [n.as_str()]).collect();
+    let parts: Vec<&[&str]> = parts.iter().map(<[&str; 1]>::as_slice).collect();
+    let files = project.containing(&parts);
+    let units: Vec<Vec<u16>> = names.iter().map(|n| n.encode_utf16().collect()).collect();
+    let each = project.each(files.len(), |i| {
+        let file = &files[i];
+        let resolver = Resolver::new(project);
+        let mut found = Vec::new();
+        visit(&file.source.tree, |node, _| {
+            let range = span(node);
+            if !is_name(node) || units.iter().all(|u| *u != file.source.text[range.clone()]) {
+                return;
+            }
+            let certain = match (resolver.resolve(file, node), &wanted, &library) {
+                (Answer::Found(other), Some(wanted), _) => {
+                    let mut others = other.iter();
+                    if !others.any(|o| wanted.matches(&resolver, o)) {
+                        return;
+                    }
+                    true
+                }
+                (Answer::Library(a), None, Some(b)) => {
+                    if a != *b {
+                        return;
+                    }
+                    true
+                }
+                (Answer::Library(_), Some(_), _) | (Answer::Found(_), None, Some(_)) => return,
+                _ => false,
+            };
+            found.push(Location {
+                path: file.path.clone(),
+                certain,
+                ..file.source.location(range.start, Role::Variable)
+            });
+        });
+        found
+    });
+    each.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
@@ -791,6 +894,7 @@ mod tests {
         export class Caja {\r\
         ancho = 1;\r\
         constructor(private api: Api) {}\r\
+        closeDialog() {}\r\
         abrir(modo: string) { return this.cerrar(modo, LIMITE); }\r\
         cerrar(a: string, b: number) { const { c, d: e } = this.api; return c + e; }\r}\r\
         export const sumar = (a: number, b: number) => a + b;\r\
@@ -823,9 +927,16 @@ mod tests {
     }
 
     fn definition(source: &Source, position: usize) -> Vec<usize> {
-        let target = source.target(position).unwrap();
-        let found = source.local_definitions(&target);
-        found.iter().map(|l| l.start).collect()
+        let text: Vec<u16> = source.text.clone();
+        let request = Request {
+            search: Search::Definitions,
+            target: source.target(position).unwrap(),
+            source: Source::parse(source.language, &text).unwrap(),
+            path: None,
+        };
+        let results = super::search(request, &[], &HashMap::new(), &AtomicBool::new(false));
+        let certain = results.locations.iter().filter(|l| l.certain);
+        certain.map(|l| l.start).collect()
     }
 
     #[test]
@@ -858,6 +969,7 @@ mod tests {
             "propiedad ancho < Caja",
             "constructor constructor < Caja",
             "propiedad api < constructor",
+            "método closeDialog < Caja",
             "método abrir < Caja",
             "método cerrar < Caja",
             "función sumar < -",
@@ -908,7 +1020,6 @@ mod tests {
         assert_eq!(definition(&s, at("Api) {}", 0)), [at("Api { c", 0)]);
         // Lo importado se busca fuera con su nombre original.
         assert!(definition(&s, at("cargar();", 0)).is_empty());
-        assert_eq!(s.imported_name("cargar").as_deref(), Some("leer"));
         let target = s.target(at("a + b", 0)).unwrap();
         assert_eq!(s.local_references(&target).unwrap().len(), 2);
     }
@@ -975,23 +1086,25 @@ mod tests {
         }
         let open = HashMap::from([(files[3].clone(), units("class Cliente { }"))]);
         let run = |search, text: &str, member| {
-            let target = Target {
-                name: text.into(),
-                start: 0,
-                member,
-                own: false,
-            };
+            // Un documento sin guardar que usa el nombre.
+            let dot = if member { "x." } else { "" };
+            let code = format!("class Z {{ void F() {{ {dot}{text}(); }} }}");
+            let source = source(Language::CSharp, &code);
+            let target = source.target(find(&code, &format!("{text}("), 0)).unwrap();
             let request = Request {
                 search,
-                language: Language::CSharp,
                 target,
-                name: text.into(),
+                source,
+                path: None,
             };
-            let results = super::search(&request, &files, &open, &AtomicBool::new(false));
+            let results = super::search(request, &files, &open, &AtomicBool::new(false));
             assert!(!results.partial);
             assert_eq!(results.skipped, 1, "solo el código demasiado grande");
             let found = results.locations;
-            let name = |l: &Location| l.path.as_ref()?.file_name()?.to_str().map(str::to_owned);
+            let name = |l: &Location| match &l.path {
+                Some(path) => path.file_name()?.to_str().map(str::to_owned),
+                None => Some("actual".into()),
+            };
             let found = found
                 .iter()
                 .map(|l| format!("{} {}", name(l).unwrap(), l.line));
@@ -1006,7 +1119,7 @@ mod tests {
         assert_eq!(run(Search::Definitions, "Ruta", false), ["e.cs 1"]);
         assert_eq!(
             run(Search::References, "Cliente", false),
-            ["a.cs 1", "a.cs 1", "b.cs 2", "b.cs 2", "d.cs 1"]
+            ["actual 1", "a.cs 1", "a.cs 1", "b.cs 2", "d.cs 1"]
         );
         std::fs::remove_dir_all(&root).unwrap();
     }

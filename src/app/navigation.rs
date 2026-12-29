@@ -117,7 +117,12 @@ impl App {
         self.remember(here);
         self.move_caret(location.start);
         let same = Rc::ptr_eq(&before, &self.doc()) && !from_dialog;
-        self.announce_arrival(same, "");
+        let doubt = if location.certain || from_dialog {
+            ""
+        } else {
+            "Posible definición, "
+        };
+        self.announce_arrival(same, doubt);
     }
 
     pub(super) fn look_up(&self, search: Search) {
@@ -132,12 +137,13 @@ impl App {
             self.announce("No hay ningún nombre en el cursor");
             return;
         };
+        // Lo local no necesita buscar en la carpeta.
         let local = match search {
             Search::Definitions if source.is_definition(&target) => {
                 self.announce(&format!("Ya estás en la definición de {}", target.name));
                 return;
             }
-            Search::Definitions => source.local_definitions(&target),
+            Search::Definitions => source.local_definition(&target).into_iter().collect(),
             Search::References => source.local_references(&target).unwrap_or_default(),
         };
         if !local.is_empty() {
@@ -148,14 +154,13 @@ impl App {
             self.show_locations(search, &target.name, &results);
             return;
         }
-        let name = source
-            .imported_name(&target.name)
-            .unwrap_or_else(|| target.name.clone());
+        let name = target.name.clone();
+        let path = self.doc().file.borrow().as_ref().map(|f| f.path.clone());
         let request = symbols::Request {
             search,
-            language: source.language(),
             target,
-            name: name.clone(),
+            source,
+            path,
         };
         // Los documentos abiertos valen aunque estén fuera de la carpeta, y de
         // los que tienen cambios se usa el texto sin guardar.
@@ -190,7 +195,7 @@ impl App {
                 let paths = found.into_iter().map(|f| f.path);
                 files.extend(paths.filter(|p| !open.contains(&key(p))));
             }
-            let mut results = symbols::search(&request, &files, &texts, &stop);
+            let mut results = symbols::search(request, &files, &texts, &stop);
             results.partial |= partial;
             results
         });
@@ -251,27 +256,37 @@ impl App {
             0 => String::new(),
             count => format!("{} sin revisar", plural(count, "archivo")),
         };
+        // Sin conocer el tipo solo se sabe que se llaman igual.
+        let certain = found.iter().filter(|l| l.certain).count();
         let what = match search {
+            Search::Definitions if certain == 0 && !found.is_empty() => "Definiciones posibles",
             Search::Definitions => "Definiciones",
+            Search::References if certain == 0 && !found.is_empty() => "Referencias posibles",
             Search::References => "Referencias",
         };
+        let separator = if skipped.is_empty() { "" } else { ". " };
         if found.is_empty() {
-            let place = if self.tree.root().is_some() {
-                "en la carpeta. Puede ser de una biblioteca"
+            let has_folder = self.tree.root().is_some();
+            let place = if has_folder {
+                "en la carpeta"
             } else {
                 "en los archivos abiertos. Abre una carpeta para buscar en ella"
             };
-            let separator = if skipped.is_empty() { "" } else { ". " };
-            self.announce(&format!(
-                "{what} de {name}: ninguna {place}{separator}{skipped}"
-            ));
+            let message = match &results.library {
+                Some(owner) if owner == name => format!("{name} no está {place}"),
+                Some(owner) => format!("{name} es de {owner}, que no está {place}"),
+                None if has_folder => {
+                    format!("{what} de {name}: ninguna {place}. Puede ser de una biblioteca")
+                }
+                None => format!("{what} de {name}: ninguna {place}"),
+            };
+            self.announce(&format!("{message}{separator}{skipped}"));
             return;
         }
         if let [only] = found {
             if search == Search::Definitions {
                 self.jump(only, false);
             } else {
-                let separator = if skipped.is_empty() { "" } else { ". " };
                 self.announce(&format!(
                     "No hay más referencias a {name}{separator}{skipped}"
                 ));
@@ -291,7 +306,12 @@ impl App {
                         None => format!("{name}, "),
                     }
                 });
-                format!("{file}línea {}: {}", l.line, l.text)
+                let doubt = if l.certain || certain == 0 {
+                    ""
+                } else {
+                    "posible, "
+                };
+                format!("{doubt}{file}línea {}: {}", l.line, l.text)
             })
             .collect();
         let more = if results.partial {
@@ -300,10 +320,11 @@ impl App {
             ""
         };
         let separator = if skipped.is_empty() { "" } else { ", " };
-        let title = format!(
-            "{what} de {name}: {}{more}{separator}{skipped}",
-            found.len()
-        );
+        let count = match found.len() - certain {
+            doubtful if certain > 0 && doubtful > 0 => format!("{certain} y {doubtful} posibles"),
+            _ => found.len().to_string(),
+        };
+        let title = format!("{what} de {name}: {count}{more}{separator}{skipped}");
         if let Some(index) = self.pick(&title, "&Resultados:", &labels) {
             self.jump(&found[index], true);
         }

@@ -1783,6 +1783,48 @@ fn code_navigation_is_spoken() {
 }
 
 #[test]
+fn doubts_and_libraries_are_spoken() {
+    let folder = TempFolder::new("dudas", &["x.txt"]);
+    let text = "class A { string s; void F() { s.Trim(); raro.Dos(); raro.Tres(); } }\n";
+    fs::write(folder.0.join("a.cs"), text).unwrap();
+    let other = "class B { void Dos() { } void Tres() { } }\nclass C { void Tres() { } }\n";
+    fs::write(folder.0.join("b.cs"), other).unwrap();
+    let paths = [&*folder.0, &folder.0.join("a.cs")];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let go = |part: &str| {
+        let at = i32::try_from(text.find(part).unwrap()).unwrap();
+        app.select(at, at);
+        app.command(command::DEFINITION);
+    };
+    go("Trim");
+    assert_eq!(
+        heard.recv_timeout(WAIT).unwrap(),
+        "Trim es de string, que no está en la carpeta"
+    );
+    // Sin conocer el tipo no se afirma que sea esa.
+    go("Tres");
+    app.dialog();
+    app.wait_for("posibles", || (app.list_items().len() == 2).then_some(()));
+    let mut title = [0; 100];
+    let length = unsafe { GetWindowTextW(app.dialog(), &mut title) } as usize;
+    let title = String::from_utf16_lossy(&title[..length]);
+    assert_eq!(title, "Definiciones posibles de Tres: 2");
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    go("Dos");
+    app.wait_title(&folder.title("b.cs"));
+    let mut said = heard.iter();
+    assert!(said.any(|t| t.starts_with("Posible definición, b.cs")));
+}
+
+#[test]
 fn dialog_fields_have_accessible_names() {
     let app = App::start(None);
     let automation: IUIAutomation = unsafe {

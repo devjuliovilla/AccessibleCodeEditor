@@ -96,7 +96,9 @@ Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+A
 
 Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
 
-Se busca por nombre, sin conocer los tipos. Si hay varias definiciones posibles se muestra una lista. No encuentra lo que está en bibliotecas, como .NET o node_modules.
+El editor deduce el tipo de lo que hay antes del punto. Con una interfaz inyectada, F12 va a la interfaz. Las referencias incluyen sus implementaciones y dejan fuera los métodos de otras clases que se llaman igual.
+
+No es un compilador. Si no puede deducir el tipo busca por nombre, y entonces dice Posible. Si el nombre es de una biblioteca, como .NET o un paquete de node_modules, dice de qué tipo es y que no está en la carpeta.
 
 ## Atajos de navegación
 

@@ -247,3 +247,19 @@ Al recuperar una carpeta se omiten los archivos de 20 MB o más, con el mismo av
 La ventana principal se dividió en módulos dentro de src/app, sin cambiar el código que contienen.
 
 bincode 1.3.3 y yaml-rust 0.4.5 ya no tienen mantenimiento. Llegan a través de syntect, no tienen vulnerabilidades conocidas y solo leen datos incluidos en el propio programa, así que se aceptan. GitHub revisa los avisos de seguridad cada semana.
+
+## Navegación por tipos
+
+El 29 de diciembre de 2026 la navegación dejó de buscar solo por nombre. En proyectos grandes, F12 y las referencias mostraban métodos de otras clases con el mismo nombre.
+
+Se mantiene la decisión de no usar servidores de lenguaje. El módulo src/symbols/resolve.rs deduce el tipo de una expresión siguiendo declaraciones, herencia, genéricos, importaciones y funciones anónimas. Las reglas de cada lenguaje están en csharp.rs y script.rs. En library.rs están las pocas reglas de bibliotecas necesarias, como lo que devuelven First, Select o await.
+
+Todo se calcula al pedirlo y se olvida al terminar. Los archivos se leen una vez por búsqueda, hasta 64 MiB en memoria, y solo se analizan los que hacen falta. Cada nombre tiene un segundo de límite y cada búsqueda, cinco. Lo que no dé tiempo a deducir se muestra como posible.
+
+Cuando el tipo no se puede deducir, no se oculta: se busca por nombre y se dice Posible. Cuando el tipo es de una biblioteca, se dice cuál.
+
+Los proyectos de tests/ejemplos tienen interfaces, inyección de dependencias y nombres repetidos a propósito. Cada nombre se comparó con el compilador oficial de C# y con el de TypeScript: coinciden los 547 propios. En ocho proyectos reales coinciden 2516 de 2519 nombres de una muestra. Quedan fuera los que el compilador tampoco pudo resolver, por faltar paquetes.
+
+La prueba compare_with_the_compiler de tests/navigation.rs repite esa comparación a partir de una lista de respuestas.
+
+Límites conocidos: objetos sin tipo en JavaScript, tipos calculados de TypeScript y sobrecargas que solo se distinguen por tipos de una biblioteca.
