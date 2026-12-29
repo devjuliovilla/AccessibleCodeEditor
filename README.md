@@ -214,6 +214,14 @@ Cada parte se desarrolla en su propia rama feature y pasa a develop después de 
 
 ---
 
+# Licencia
+
+AccessibleCodeEditor es software libre con licencia GPL 3. Puedes usarlo, estudiarlo, modificarlo y compartirlo. Si distribuyes una versión modificada, debes publicar su código con la misma licencia. Se ofrece sin ninguna garantía. El texto completo está en el archivo LICENSE.
+
+Las bibliotecas que incluye tienen sus propias licencias, que acompañan a cada versión publicada.
+
+---
+
 # Límites conocidos
 
 El control de texto divide en varias filas las líneas de más de unos 13 000 caracteres. F9 sigue diciendo la línea real.

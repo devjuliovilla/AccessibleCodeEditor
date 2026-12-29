@@ -22,4 +22,10 @@ Los fallos se pueden contar en:
 
 https://github.com/devjuliovilla/AccessibleCodeEditor/issues
 
+LICENCIA
+
+AccessibleCodeEditor es software libre con licencia GPL 3, sin ninguna garantía. El texto está en LICENCIA.txt, en inglés, que es su versión oficial. El código fuente está en:
+
+https://github.com/devjuliovilla/AccessibleCodeEditor
+
 El programa incluye bibliotecas de otras personas. Sus licencias están en los archivos LICENCIAS-DE-TERCEROS.txt y LICENCIAS-DE-RUST.html.

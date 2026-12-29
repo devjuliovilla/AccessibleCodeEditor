@@ -41,6 +41,7 @@ foreach ($prohibido in "Users\$usuario", 'VCRUNTIME140') {
 }
 Copy-Item $exe $paquete
 Copy-Item (Join-Path $raiz 'docs\LEEME.txt') $paquete
+Copy-Item (Join-Path $raiz 'LICENSE') (Join-Path $paquete 'LICENCIA.txt')
 
 # Licencias de todo lo que va dentro del ejecutable.
 $texto = [Text.StringBuilder]::new()
