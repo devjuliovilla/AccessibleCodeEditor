@@ -423,9 +423,47 @@ impl App {
         };
         match prepare() {
             Ok(path) => {
-                self.load(&path);
+                if !self.load(&path) {
+                    return;
+                }
+                match self.complete_shortcuts(&path) {
+                    Ok(0) => {}
+                    Ok(added) => self.announce_later(&format!(
+                        "{} al archivo, agrupadas. {}",
+                        if added == 1 {
+                            "Se añadió 1 orden que faltaba".into()
+                        } else {
+                            format!("Se añadieron {added} órdenes que faltaban")
+                        },
+                        self.display_name()
+                    )),
+                    Err(e) => self.error(
+                        "No se pudieron añadir los atajos que faltan.",
+                        &e.to_string(),
+                    ),
+                }
             }
             Err(e) => self.error("No se pudo abrir el archivo de atajos.", &e.to_string()),
         }
+    }
+
+    /// Añade al archivo, ya abierto, las órdenes más nuevas que él. Antes guarda
+    /// una copia. Con cambios sin guardar no hace nada.
+    fn complete_shortcuts(&self, path: &Path) -> io::Result<usize> {
+        let doc = self.doc();
+        if doc.differs_from_saved() || self.is_read_only() {
+            return Ok(0);
+        }
+        let content = std::fs::read(path)?;
+        let Some((json, added)) = Shortcuts::complete(&config_text(&content)) else {
+            return Ok(0);
+        };
+        std::fs::write(path.with_file_name("atajos.anterior.json"), &content)?;
+        storage::save(path, json.as_bytes())?;
+        if let Some(fresh) = self.read(path) {
+            self.replace(&doc, fresh);
+        }
+        self.request_config_check();
+        Ok(added)
     }
 }

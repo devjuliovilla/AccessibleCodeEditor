@@ -126,7 +126,7 @@ Medido el 28 de diciembre de 2026 con el mismo método que la POC. El ejecutable
 
 ## Atajos configurables
 
-Los valores por defecto están en el programa y atajos.json solo guarda lo que la persona cambia. Un atajo elegido en el archivo se retira de la acción que lo tenía por defecto.
+Los valores por defecto están en el programa y atajos.json solo guarda lo que la persona cambia. Un atajo elegido en el archivo se retira de la acción que lo tenía por defecto. Desde el 29 de diciembre de 2026 las órdenes van en apartados con nombre, y Personalizar atajos completa los archivos anteriores. Los que no tienen apartados siguen valiendo.
 
 El archivo se vuelve a leer al guardar en el editor y al regresar a cualquier ventana. Nunca se sobrescribe si ya existe.
 
@@ -247,3 +247,55 @@ Al recuperar una carpeta se omiten los archivos de 20 MB o más, con el mismo av
 La ventana principal se dividió en módulos dentro de src/app, sin cambiar el código que contienen.
 
 bincode 1.3.3 y yaml-rust 0.4.5 ya no tienen mantenimiento. Llegan a través de syntect, no tienen vulnerabilidades conocidas y solo leen datos incluidos en el propio programa, así que se aceptan. GitHub revisa los avisos de seguridad cada semana.
+
+## Navegación por tipos
+
+El 29 de diciembre de 2026 la navegación dejó de buscar solo por nombre. En proyectos grandes, F12 y las referencias mostraban métodos de otras clases con el mismo nombre.
+
+Se mantiene la decisión de no usar servidores de lenguaje. El módulo src/symbols/resolve.rs deduce el tipo de una expresión siguiendo declaraciones, herencia, genéricos, importaciones y funciones anónimas. Las reglas de cada lenguaje están en csharp.rs y script.rs. En library.rs están las pocas reglas de bibliotecas necesarias, como lo que devuelven First, Select o await.
+
+Todo se calcula al pedirlo y se olvida al terminar. Los archivos se leen una vez por búsqueda, hasta 64 MiB en memoria, y solo se analizan los que hacen falta. Cada nombre tiene un segundo de límite y cada búsqueda, cinco. Lo que no dé tiempo a deducir se muestra como posible.
+
+Cuando el tipo no se puede deducir, no se oculta: se busca por nombre y se dice Posible. Cuando el tipo es de una biblioteca, se dice cuál.
+
+Los proyectos de tests/ejemplos tienen interfaces, inyección de dependencias y nombres repetidos a propósito. Cada nombre se comparó con el compilador oficial de C# y con el de TypeScript: coinciden los 547 propios. En ocho proyectos reales coinciden 2516 de 2519 nombres de una muestra. Quedan fuera los que el compilador tampoco pudo resolver, por faltar paquetes.
+
+La prueba compare_with_the_compiler de tests/navigation.rs repite esa comparación a partir de una lista de respuestas.
+
+Límites conocidos: objetos sin tipo en JavaScript, tipos calculados de TypeScript y sobrecargas que solo se distinguen por tipos de una biblioteca.
+
+Ir a la implementación usa las mismas reglas. Busca los tipos que heredan, directa o indirectamente, y en cada uno el miembro que se usaría de verdad, aunque venga de una clase base. No muestra interfaces, métodos abstractos ni el lugar donde ya está el cursor. En TypeScript solo cuenta lo que declara implements o extends.
+
+## Bloques contraídos
+
+El texto contraído no se marca como oculto. Se probó: RichEdit lo quita al copiar, y se perdería código sin avisar. En su lugar, las líneas contraídas quedan con letra de 1 punto e interlineado mínimo, y el editor lleva el cursor al otro lado cuando una flecha entra en ellas.
+
+Contraer no entra en Deshacer ni marca el archivo como modificado. Nada contraído se cambia sin verse: antes de una edición que lo toque, se expande. Supr al final de la cabecera y Retroceso justo debajo solo expanden, sin borrar.
+
+Después de deshacer, rehacer o pegar se repasa la altura de todas las líneas, porque RichEdit puede devolver texto con la altura que tenía o copiar la de la línea vecina.
+
+Contraer un bloque tarda unos milisegundos, además del análisis del archivo: unos 20 ms por cada 10 000 letras en la versión de pruebas.
+
+Límites conocidos: la lectura continua y el cursor de revisión de NVDA sí pasan por las líneas contraídas, porque el control las sigue teniendo. Los bloques contraídos no se recuerdan al cerrar el archivo. Solo funciona en los lenguajes con navegación de código.
+
+## Memoria con proyectos grandes
+
+Medido el 29 de diciembre de 2026, con color y diez archivos abiertos de proyectos reales, después de recorrerlos y hacer nueve búsquedas de código. La prueba es measure_heavy_use.
+
+Con C#, 2960 archivos en la carpeta: 62 MiB de working set y 44 privados, con un pico de 98.
+
+Con TypeScript, 877 archivos: 135 MiB de working set y 119 privados, con un pico de 145. Con otro de 65 archivos: 166 MiB y 151 privados, con un pico de 223.
+
+Al repetir el uso tres veces, los dos de TypeScript se mantienen estables. La ventana vacía sigue en 2,6 MiB privados.
+
+La mayor parte era del coloreado, que se corrigió después.
+
+## Memoria del color
+
+Medido el 29 de diciembre de 2026, un lenguaje por proceso y con hasta 200 000 letras de código real. El motor sin usar ocupa 1,4 MB. XML, XAML, JSON, YAML, TOML, SQL, PowerShell y HTTP suman 8 o menos. CSS, 16; Python, 23; HTML, 31; SCSS, 32; C#, 32; JavaScript, 39; Razor, 41; Markdown, 49. JSX suma 98; TSX, 114; TypeScript, 128.
+
+La causa está en la biblioteca: syntect compila cada expresión regular al usarla y la conserva con su caché. Las gramáticas de TypeScript y TSX tienen muchas más. No ofrece un ajuste para limitarlo.
+
+El editor las suelta de dos formas. Tras 30 segundos sin colorear nada, vuelve a cargar las gramáticas sin compilar: TypeScript baja de 128 a 14 MB. Y conserva como máximo dos lenguajes compilados: antes, once seguidos llegaban a 362 MB. El análisis ya hecho sigue valiendo, así que la edición siguiente solo recompila lo que necesita. Ocurre en el hilo de coloreado y no retrasa la escritura.
+
+Los archivos mjs y cjs usan ahora la gramática de JavaScript, que gasta menos de la mitad que la de TSX. Los archivos http y rest usan una gramática propia: rest se tomaba por reStructuredText y http se quedaba sin color. Los .h dejan de tomarse por Objective-C. Quedan como texto plano sln y bicep.

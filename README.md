@@ -90,13 +90,17 @@ Ctrl+K y después Ctrl+M eligen el lenguaje del documento. En el menú Editar es
 
 Funciona en C#, TypeScript, JavaScript, TSX y JSX.
 
-F12 va a la definición del nombre en el que está el cursor, aunque esté en otro archivo de la carpeta. Mayús+F12 busca sus referencias. Alt+Flecha izquierda vuelve a donde estabas y Alt+Flecha derecha avanza.
+F12 va a la definición del nombre en el que está el cursor, aunque esté en otro archivo de la carpeta. Ctrl+F12 va a la implementación: desde una interfaz o uno de sus métodos, a las clases que la implementan. Mayús+F12 busca sus referencias. Alt+Flecha izquierda vuelve a donde estabas y Alt+Flecha derecha avanza.
 
 Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+Av Pág y Alt+Re Pág van al método o clase siguiente y anterior.
 
 Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
 
-Se busca por nombre, sin conocer los tipos. Si hay varias definiciones posibles se muestra una lista. No encuentra lo que está en bibliotecas, como .NET o node_modules.
+Ctrl+M Ctrl+M contrae el bloque donde está el cursor, o lo expande si ya está contraído. La cabecera queda a la vista y las flechas saltan lo contraído. Al llegar a la cabecera se oye cuántas líneas hay contraídas. El texto no cambia: se guarda y se copia completo. Buscar o saltar a algo contraído lo expande, y también borrar algo que lo toque.
+
+El editor deduce el tipo de lo que hay antes del punto. Con una interfaz inyectada, F12 va a la interfaz. Las referencias incluyen sus implementaciones y dejan fuera los métodos de otras clases que se llaman igual.
+
+No es un compilador. Si no puede deducir el tipo busca por nombre, y entonces dice Posible. Si el nombre es de una biblioteca, como .NET o un paquete de node_modules, dice de qué tipo es y que no está en la carpeta.
 
 ## Atajos de navegación
 
@@ -112,7 +116,7 @@ Alt o F10 abren los menús.
 
 ## Cambiar los atajos
 
-En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
+En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales, agrupados por apartados: Archivo, Carpeta, Edición, Buscar, Líneas, Código, Moverse y Aspecto. Si el archivo es de una versión anterior, le añade las órdenes que falten, conserva tus cambios y deja una copia en atajos.anterior.json. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
 
 Cambia el texto de la derecha, por ejemplo "buscar": "Ctrl+D". Para poner varios atajos, escríbelos entre corchetes y separados por comas. Para quitar uno, deja las comillas vacías. Un atajo de dos pasos se escribe seguido, como "Ctrl+K Ctrl+O". Los cambios se aplican al guardar.
 
@@ -124,7 +128,9 @@ No se admiten letras sin Ctrl o Alt, porque impedirían escribir. Tampoco Ctrl+A
 
 El color se activa o desactiva en el menú Ver. Si Windows está en alto contraste, empieza desactivado.
 
-Está probado con C#, JavaScript, JSON y Rust. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable. TypeScript y PowerShell todavía no tienen color.
+Tienen color, entre otros, C#, TypeScript, TSX, JavaScript, JSX, HTML, CSS, SCSS, SQL, Python, JSON, XML, XAML, YAML, TOML, Markdown, PowerShell, Bash, Rust y los archivos de peticiones .http y .rest. En las páginas Razor se colorea el HTML, pero no el código C#. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable.
+
+El color consume memoria, y cuánta depende del lenguaje. SQL, JSON o XML necesitan menos de 10 MB; C# o JavaScript, entre 30 y 40; TypeScript, TSX y JSX, alrededor de 100. Tras 30 segundos sin colorear nada, el editor libera casi toda. Desactivar el color evita ese gasto.
 
 ---
 

@@ -491,6 +491,20 @@ impl App {
         key: VIRTUAL_KEY,
         done: impl Fn() -> bool,
     ) {
+        assert!(
+            self.try_chord(target, modifiers, key, WAIT, done),
+            "tiempo agotado: efecto del atajo"
+        );
+    }
+
+    fn try_chord(
+        &self,
+        target: HWND,
+        modifiers: &[VIRTUAL_KEY],
+        key: VIRTUAL_KEY,
+        limit: Duration,
+        done: impl Fn() -> bool,
+    ) -> bool {
         let mut state = [0u8; 256];
         modifiers
             .iter()
@@ -506,9 +520,15 @@ impl App {
                 PostMessageW(Some(target), WM_KEYDOWN, modifier, LPARAM(1)).unwrap();
             }
             PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
-            self.wait_for("efecto del atajo", || done().then_some(()));
+            let start = Instant::now();
+            let mut worked = done();
+            while !worked && start.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+                worked = done();
+            }
             SetKeyboardState(&[0; 256]).unwrap();
             let _ = AttachThreadInput(own, other, false);
+            worked
         }
     }
 
@@ -1287,7 +1307,7 @@ fn two_step_shortcut_opens_the_folder_dialog() {
     let ctrl = [VK_CONTROL];
     // El primer paso no tiene efecto visible: se da tiempo a que se lea.
     let settle = || {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
         true
     };
     // Un segundo paso sin acción no hace nada ni escribe en el texto.
@@ -1332,7 +1352,14 @@ fn control_and_arrows_scroll_without_moving_the_caret() {
     let app = App::start(Some(&file.0));
     let top = || unsafe { SendMessageW(app.editor(), 0x00CE, None, None) }.0;
     assert_eq!(top(), 0);
-    app.chord(app.editor(), &[VK_CONTROL], VK_DOWN, || top() == 1);
+    // Windows Server pierde a veces el Ctrl de la primera combinación simulada,
+    // y entonces el editor recibe solo la flecha.
+    let limit = Duration::from_secs(3);
+    let worked = (0..3).any(|_| {
+        app.select(0, 0);
+        app.try_chord(app.editor(), &[VK_CONTROL], VK_DOWN, limit, || top() == 1)
+    });
+    assert!(worked, "Ctrl+flecha abajo no desplaza");
     assert_eq!(app.selected(), (0, 0));
 }
 
@@ -1386,6 +1413,27 @@ fn shortcuts_can_be_changed_in_a_file() {
     });
     app.press(CANCEL as u16);
     app.wait_no_dialog();
+
+    // A un archivo de una versión anterior le añade lo que falta.
+    let old = "{ \"buscar\": \"Ctrl+D\", \"buscarReferencias\": \"Alt+F12\" }";
+    fs::write(&file, old).unwrap();
+    activate();
+    app.wait_for("referencias", || {
+        let text = app.menu_text(command::REFERENCES);
+        text.ends_with("\tAlt+F12").then_some(())
+    });
+    app.command(command::EDIT_SHORTCUTS);
+    app.wait_for("archivo completo", || {
+        let text = app.text().ok()?;
+        (text.contains("  \"Código\": {\r") && text.contains("\"irAImplementacion\": \"Ctrl+F12\""))
+            .then_some(())
+    });
+    let json = fs::read_to_string(&file).unwrap();
+    assert!(json.contains(r#""buscar": "Ctrl+D""#) && json.contains(r#""Alt+F12""#));
+    let copy = folder.join("atajos.anterior.json");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), old);
+    fs::remove_file(copy).unwrap();
+    assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+D");
 
     // Un error se explica una sola vez y no deja sin atajos.
     fs::write(&file, "{ esto no es JSON").unwrap();
@@ -1780,6 +1828,112 @@ fn code_navigation_is_spoken() {
     app.command(command::NEW);
     let _ = heard.recv_timeout(WAIT);
     expect(command::SYMBOLS, "La navegación de código funciona en");
+}
+
+#[test]
+fn doubts_and_libraries_are_spoken() {
+    let folder = TempFolder::new("dudas", &["x.txt"]);
+    let text = "class A { string s; void F() { s.Trim(); raro.Dos(); raro.Tres(); } }\n";
+    fs::write(folder.0.join("a.cs"), text).unwrap();
+    let other = "class B { void Dos() { } void Tres() { } }\nclass C { void Tres() { } }\n";
+    fs::write(folder.0.join("b.cs"), other).unwrap();
+    let paths = [&*folder.0, &folder.0.join("a.cs")];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let go = |part: &str| {
+        let at = i32::try_from(text.find(part).unwrap()).unwrap();
+        app.select(at, at);
+        app.command(command::DEFINITION);
+    };
+    go("Trim");
+    assert_eq!(
+        heard.recv_timeout(WAIT).unwrap(),
+        "Trim es de string, que no está en la carpeta"
+    );
+    // Sin conocer el tipo no se afirma que sea esa.
+    go("Tres");
+    app.dialog();
+    app.wait_for("posibles", || (app.list_items().len() == 2).then_some(()));
+    let mut title = [0; 100];
+    let length = unsafe { GetWindowTextW(app.dialog(), &mut title) } as usize;
+    let title = String::from_utf16_lossy(&title[..length]);
+    assert_eq!(title, "Definiciones posibles de Tres: 2");
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    go("Dos");
+    app.wait_title(&folder.title("b.cs"));
+    let mut said = heard.iter();
+    assert!(said.any(|t| t.starts_with("Posible definición, b.cs")));
+}
+
+#[test]
+fn folding_and_implementations_are_spoken() {
+    let folder = TempFolder::new("contraer", &["x.txt"]);
+    let text = "interface I\n{\n    void Uno();\n}\nclass A : I\n{\n    public void Uno()\n    {\n        int b;\n    }\n}\nclass C { void F(I i) { i.Uno(); } }\n";
+    let path = folder.0.join("a.cs");
+    fs::write(&path, text).unwrap();
+    let paths = [&*folder.0, &*path];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let expect = |expected: &str| {
+        let until = Instant::now() + WAIT;
+        let mut said = Vec::new();
+        while !said.iter().any(|t| t == expected) {
+            let left = until.saturating_duration_since(Instant::now());
+            match heard.recv_timeout(left) {
+                Ok(t) => said.push(t),
+                Err(_) => panic!("no se oyó {expected:?}, sino {said:?}"),
+            }
+        }
+    };
+    let go = |part: &str| {
+        let at = i32::try_from(text.find(part).unwrap()).unwrap();
+        app.select(at, at);
+        at
+    };
+    go("Uno(); }");
+    app.command(command::IMPLEMENTATION);
+    expect("línea 7: public void Uno()");
+    app.command(command::IMPLEMENTATION);
+    expect("No hay otra implementación de Uno");
+    go("int b");
+    app.command(command::FOLD);
+    expect("Bloque contraído, 3 líneas. Ahora, línea 7: public void Uno()");
+    // Se sale y se vuelve con las flechas.
+    app.key(
+        app.editor(),
+        windows::Win32::UI::Input::KeyboardAndMouse::VK_UP,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    app.key(app.editor(), VK_DOWN);
+    expect("Contraído, 3 líneas");
+    app.command(command::SAVE);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    app.command(command::FOLD);
+    expect("Bloque expandido, 3 líneas");
+    app.command(command::FOLD);
+    expect("Bloque contraído, 3 líneas");
+    // Supr al final de la cabecera avisa y no borra.
+    let at = go("()\n    {") + 2;
+    app.select(at, at);
+    app.key(
+        app.editor(),
+        windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE,
+    );
+    expect("Bloque expandido");
+    app.wait_text(&text.replace('\n', "\r"));
 }
 
 #[test]
@@ -2184,4 +2338,97 @@ fn measure_folder() {
     app.press(CANCEL as u16);
     app.wait_no_dialog();
     show("tras abrir por nombre");
+}
+
+/// Memoria con un proyecto grande: `NAV_DIR` es su carpeta. Solo lee.
+#[test]
+#[ignore = "medición"]
+fn measure_heavy_use() {
+    let Some(root) = std::env::var_os("NAV_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let ignored = accessible_code_editor::preferences::Preferences::default().ignored;
+    let (files, _) = accessible_code_editor::files::walk(&root, &ignored, &never);
+    let mut code: Vec<(u64, PathBuf)> = files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|p| p.extension().is_some_and(|e| e == "cs" || e == "ts"))
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p)))
+        .filter(|f| f.0 < 200_000)
+        .collect();
+    code.sort();
+    let largest: Vec<PathBuf> = code.into_iter().rev().take(10).map(|f| f.1).collect();
+    let mut paths = vec![root.as_path()];
+    paths.extend(largest.iter().map(PathBuf::as_path));
+    let app = App::launch_alone(&paths);
+    app.wait_window();
+    let show = |moment: &str| {
+        let m = app.memory();
+        let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
+        println!(
+            "{moment}: working set {:.1} MiB, privada {:.1} MiB, pico de working set {:.1} MiB",
+            mib(m.WorkingSetSize),
+            mib(m.PrivateUsage),
+            mib(m.PeakWorkingSetSize)
+        );
+    };
+    std::thread::sleep(Duration::from_secs(4));
+    app.enable_color();
+    println!("{} archivos en la carpeta", files.len());
+    show("diez archivos abiertos");
+    for _ in 0..10 {
+        app.command(command::NEXT_TAB);
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+    show("tras recorrerlos todos");
+    for id in [
+        command::DEFINITION,
+        command::REFERENCES,
+        command::IMPLEMENTATION,
+    ] {
+        for step in 1..=3 {
+            // Una llamada a un método: el nombre que sigue a un punto.
+            let text = app.text().unwrap();
+            let calls: Vec<usize> = text.match_indices('.').map(|m| m.0).collect();
+            if let Some(&at) = calls.get(calls.len() * step / 4) {
+                let at = text[..=at].encode_utf16().count() as i32;
+                app.select(at, at);
+                app.command(id);
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            if app.find("#32770").is_some() {
+                app.press(CANCEL as u16);
+                app.wait_no_dialog();
+            }
+        }
+    }
+    show("tras nueve búsquedas de código");
+    for _ in 0..4 {
+        app.command(command::FOLD);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    show("tras contraer y expandir");
+    // Si se repite lo mismo, no debe seguir creciendo.
+    for round in 1..=3 {
+        for _ in 0..10 {
+            app.command(command::NEXT_TAB);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        let text = app.text().unwrap();
+        let dot = text.rfind('.').unwrap_or(0);
+        let at = text[..dot].encode_utf16().count() as i32 + 1;
+        app.select(at, at);
+        app.command(command::REFERENCES);
+        std::thread::sleep(Duration::from_millis(3000));
+        if app.find("#32770").is_some() {
+            app.press(CANCEL as u16);
+            app.wait_no_dialog();
+        }
+        show(&format!("repetición {round}"));
+    }
+    // El color libera su memoria tras un rato sin trabajo.
+    std::thread::sleep(Duration::from_secs(33));
+    show("en reposo");
 }

@@ -14,7 +14,7 @@ use accessible_code_editor::document::{decode, encode, normalize};
 use accessible_code_editor::editor::{Editor, Selection};
 use accessible_code_editor::highlight::{Ack, Engine, Job, Span};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::SetKeyboardState;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_EX_STYLE, WM_CHAR, WM_KEYDOWN,
     WS_OVERLAPPEDWINDOW,
@@ -628,4 +628,225 @@ fn scrolling_keeps_the_caret_and_the_text() {
     assert_eq!(host.editor.selection(), caret);
     assert_eq!(host.string(), source);
     assert!(!host.editor.can_undo());
+}
+
+const BLOCKS: &str = "class A\r{\r    void Uno()\r    {\r        a;\r        b;\r    }\r    void Dos()\r    {\r        c;\r    }\r}\r";
+
+/// Documento con el método `Uno` contraído y sus líneas.
+fn folded() -> (Host, usize, usize) {
+    let host = Host::with(BLOCKS);
+    let start = BLOCKS.find("    {\r        a").unwrap();
+    let end = BLOCKS.find("    void Dos").unwrap();
+    host.editor.fold(start..end).unwrap();
+    (host, start, end)
+}
+
+fn caret(host: &Host, position: usize) {
+    host.editor.select(Selection {
+        start: position,
+        end: position,
+    });
+}
+
+/// Altura en la pantalla de un tramo de líneas enteras.
+fn height(host: &Host, start: usize, end: usize) -> i32 {
+    let top = |position: usize| {
+        let mut point = windows::Win32::Foundation::POINT::default();
+        unsafe {
+            SendMessageW(
+                host.editor.hwnd(),
+                0xD6,
+                Some(WPARAM(&raw mut point as usize)),
+                Some(LPARAM(position as isize)),
+            )
+        };
+        point.y
+    };
+    top(end) - top(start)
+}
+
+#[test]
+fn folding_changes_neither_text_nor_undo() {
+    let _turn = turn();
+    let (host, start, end) = folded();
+    assert_eq!(host.string(), BLOCKS);
+    assert!(!host.editor.can_undo());
+    assert_eq!(host.editor.folded_lines(start - 1), Some(4));
+    assert_eq!(host.editor.line_of(end), 7);
+    let line = height(&host, end, end + 15);
+    assert!(height(&host, start, end) < line);
+    host.paint("a.cs");
+    host.editor.set_font_name("Courier New");
+    host.editor.set_colors(Some((0x00FF_FFFF, 0)));
+    assert!(height(&host, start, end) < line);
+    host.editor.unfold(start - 1);
+    assert_eq!(host.editor.folded_lines(start - 1), None);
+    assert!(height(&host, start, end) > 3 * line);
+    assert!(!host.editor.can_undo());
+    assert_eq!(host.string(), BLOCKS);
+}
+
+#[test]
+fn keys_step_over_a_folded_block() {
+    let _turn = turn();
+    let (host, start, end) = folded();
+    let header = start - 15;
+    let cases = [
+        (VK_DOWN, header + 6, end + 6),
+        (VK_UP, end + 6, header + 6),
+        (VK_RIGHT, start - 1, end),
+        (VK_LEFT, end, start - 1),
+        (VK_DOWN, header, end),
+        (VK_UP, end, header),
+    ];
+    for (key, from, to) in cases {
+        caret(&host, from);
+        host.key(WM_KEYDOWN, usize::from(key.0));
+        let selection = host.editor.selection();
+        assert_eq!((selection.start, selection.end), (to, to), "{key:?} {from}");
+        assert!(host.editor.folded_lines(start - 1).is_some());
+    }
+    // Contraer con el cursor dentro lo deja en la cabecera.
+    host.editor.unfold(start - 1);
+    caret(&host, start + 10);
+    host.editor.fold(start..end).unwrap();
+    assert_eq!(host.editor.selection().end, start - 1);
+    // Ir a algo de dentro lo expande.
+    caret(&host, start + 10);
+    assert_eq!(host.editor.selection().end, start + 10);
+    assert_eq!(host.editor.folded_lines(start - 1), None);
+}
+
+#[test]
+fn a_folded_block_at_the_end_keeps_the_caret_outside() {
+    let _turn = turn();
+    let text = "class A\r{\r    b;\r}";
+    let host = Host::with(text);
+    host.editor.fold(8..text.len()).unwrap();
+    caret(&host, 3);
+    for key in [VK_DOWN, VK_NEXT] {
+        host.key(WM_KEYDOWN, usize::from(key.0));
+        assert_eq!(host.editor.line_of(host.editor.selection().end), 0);
+    }
+    host.editor.unfold(0);
+    assert_eq!(host.string(), text);
+}
+
+#[test]
+fn nothing_folded_is_changed_unseen() {
+    let _turn = turn();
+    // Supr en la cabecera y Retroceso debajo solo expanden.
+    for (key, back) in [(VK_DELETE, false), (VK_BACK, true)] {
+        let (host, start, end) = folded();
+        caret(&host, if back { end } else { start - 1 });
+        host.key(WM_KEYDOWN, usize::from(key.0));
+        if back {
+            host.key(WM_CHAR, 8);
+        }
+        assert_eq!(host.string(), BLOCKS, "{key:?}");
+        assert_eq!(host.editor.folded_lines(start - 1), None);
+    }
+    // Borrarlo seleccionado y deshacer lo devuelve a la vista.
+    let (host, start, end) = folded();
+    host.editor.select(Selection {
+        start: start - 15,
+        end,
+    });
+    host.key(WM_KEYDOWN, usize::from(VK_DELETE.0));
+    assert!(!host.string().contains("a;"));
+    assert!(host.editor.undo());
+    assert_eq!(host.string(), BLOCKS);
+    let line = height(&host, end, end + 15);
+    assert!(height(&host, start, end) > 3 * line);
+}
+
+#[test]
+fn typing_around_a_folded_block_has_normal_height() {
+    let _turn = turn();
+    let (host, start, end) = folded();
+    let line = height(&host, end, end + 15);
+    // Debajo, en la cabecera y en otra parte.
+    caret(&host, end);
+    host.type_text("xy");
+    host.key(WM_KEYDOWN, usize::from(VK_RETURN.0));
+    assert!(host.string().contains("    }\rxy\r    void Dos"));
+    assert_eq!(height(&host, end, end + 3), line);
+    assert!(height(&host, start, end) < line);
+    caret(&host, start - 1);
+    host.type_text(" // z");
+    assert!(host.string().contains("Uno() // z\r    {"));
+    assert_eq!(host.editor.folded_lines(start), Some(4));
+    host.editor.insert(&units("\nnueva\notra"));
+    assert_eq!(height(&host, start + 5, start + 16), 2 * line);
+    while host.editor.undo() {}
+    assert_eq!(host.string(), BLOCKS);
+    while host.editor.redo() {}
+    assert!(host.string().contains("otra\r    {\r        a;"));
+}
+
+/// Pasos variados con bloques contraídos: el texto y las alturas siempre
+/// corresponden a los de un editor sin contraer nada.
+#[test]
+fn folding_never_alters_what_is_edited() {
+    let _turn = turn();
+    let host = Host::with(BLOCKS);
+    let mut seed = 7_u32;
+    let mut next = |limit: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % limit
+    };
+    let keys = [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_HOME, VK_END];
+    for step in 0..600 {
+        let editor = &host.editor;
+        let before = host.string();
+        let caret_line = editor.line_of(editor.selection().end);
+        match next(9) {
+            0 | 1 => {
+                // Contraer desde la línea siguiente hasta dos o tres más.
+                let first = caret_line + 1;
+                let last = first + 1 + next(3);
+                let starts: Vec<usize> = std::iter::once(0)
+                    .chain(before.match_indices('\r').map(|m| m.0 + 1))
+                    .collect();
+                if last < starts.len() && editor.folded_lines(editor.selection().end).is_none() {
+                    editor.fold(starts[first]..starts[last]).unwrap();
+                }
+                assert_eq!(host.string(), before);
+            }
+            2 => {
+                editor.unfold(editor.selection().end);
+                assert_eq!(host.string(), before);
+            }
+            3 => host.type_text("k"),
+            4 => host.key(WM_KEYDOWN, usize::from(VK_RETURN.0)),
+            5 => {
+                host.key(WM_KEYDOWN, usize::from(VK_BACK.0));
+                host.key(WM_CHAR, 8);
+            }
+            6 => {
+                editor.undo();
+            }
+            7 => {
+                editor.redo();
+            }
+            _ => {
+                for _ in 0..4 {
+                    host.key(WM_KEYDOWN, usize::from(keys[next(keys.len())].0));
+                }
+                assert_eq!(host.string(), before);
+            }
+        }
+        let place = editor.selection().end;
+        assert!(!editor.is_folded(place), "paso {step}, cursor {place}");
+        // Las líneas a la vista miden todas lo mismo.
+        let text = host.string();
+        let mut start = 0;
+        for line in text.split_inclusive('\r') {
+            let end = start + line.len();
+            if !editor.is_folded(start) && !editor.is_folded(end) && end < text.len() {
+                assert!(height(&host, start, end) > 8, "paso {step}, línea {start}");
+            }
+            start = end;
+        }
+    }
 }

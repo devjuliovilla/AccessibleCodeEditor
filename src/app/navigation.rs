@@ -106,7 +106,8 @@ impl App {
         }
     }
 
-    fn jump(&self, location: &Location, from_dialog: bool) {
+    /// `search` falta si la persona eligió el resultado en una lista.
+    fn jump(&self, location: &Location, search: Option<Search>) {
         let here = self.place();
         let before = self.doc();
         if let Some(path) = &location.path
@@ -116,8 +117,13 @@ impl App {
         }
         self.remember(here);
         self.move_caret(location.start);
-        let same = Rc::ptr_eq(&before, &self.doc()) && !from_dialog;
-        self.announce_arrival(same, "");
+        let same = Rc::ptr_eq(&before, &self.doc()) && search.is_some();
+        let doubt = match search {
+            Some(Search::Implementations) if !location.certain => "Posible implementación, ",
+            Some(_) if !location.certain => "Posible definición, ",
+            _ => "",
+        };
+        self.announce_arrival(same, doubt);
     }
 
     pub(super) fn look_up(&self, search: Search) {
@@ -132,12 +138,16 @@ impl App {
             self.announce("No hay ningún nombre en el cursor");
             return;
         };
+        // Lo local no necesita buscar en la carpeta.
         let local = match search {
             Search::Definitions if source.is_definition(&target) => {
                 self.announce(&format!("Ya estás en la definición de {}", target.name));
                 return;
             }
-            Search::Definitions => source.local_definitions(&target),
+            Search::Implementations if source.is_definition(&target) => Vec::new(),
+            Search::Definitions | Search::Implementations => {
+                source.local_definition(&target).into_iter().collect()
+            }
             Search::References => source.local_references(&target).unwrap_or_default(),
         };
         if !local.is_empty() {
@@ -148,14 +158,13 @@ impl App {
             self.show_locations(search, &target.name, &results);
             return;
         }
-        let name = source
-            .imported_name(&target.name)
-            .unwrap_or_else(|| target.name.clone());
+        let name = target.name.clone();
+        let path = self.doc().file.borrow().as_ref().map(|f| f.path.clone());
         let request = symbols::Request {
             search,
-            language: source.language(),
             target,
-            name: name.clone(),
+            source,
+            path,
         };
         // Los documentos abiertos valen aunque estén fuera de la carpeta, y de
         // los que tienen cambios se usa el texto sin guardar.
@@ -190,7 +199,7 @@ impl App {
                 let paths = found.into_iter().map(|f| f.path);
                 files.extend(paths.filter(|p| !open.contains(&key(p))));
             }
-            let mut results = symbols::search(&request, &files, &texts, &stop);
+            let mut results = symbols::search(request, &files, &texts, &stop);
             results.partial |= partial;
             results
         });
@@ -251,27 +260,44 @@ impl App {
             0 => String::new(),
             count => format!("{} sin revisar", plural(count, "archivo")),
         };
+        // Sin conocer el tipo solo se sabe que se llaman igual.
+        let certain = found.iter().filter(|l| l.certain).count();
         let what = match search {
+            Search::Definitions if certain == 0 && !found.is_empty() => "Definiciones posibles",
             Search::Definitions => "Definiciones",
+            Search::References if certain == 0 && !found.is_empty() => "Referencias posibles",
             Search::References => "Referencias",
+            Search::Implementations if certain == 0 && !found.is_empty() => {
+                "Implementaciones posibles"
+            }
+            Search::Implementations => "Implementaciones",
         };
+        let separator = if skipped.is_empty() { "" } else { ". " };
         if found.is_empty() {
-            let place = if self.tree.root().is_some() {
-                "en la carpeta. Puede ser de una biblioteca"
+            let has_folder = self.tree.root().is_some();
+            let place = if has_folder {
+                "en la carpeta"
             } else {
                 "en los archivos abiertos. Abre una carpeta para buscar en ella"
             };
-            let separator = if skipped.is_empty() { "" } else { ". " };
-            self.announce(&format!(
-                "{what} de {name}: ninguna {place}{separator}{skipped}"
-            ));
+            let message = match &results.library {
+                Some(owner) if owner == name => format!("{name} no está {place}"),
+                Some(owner) => format!("{name} es de {owner}, que no está {place}"),
+                None if search == Search::Implementations && results.at_target => {
+                    format!("No hay otra implementación de {name}")
+                }
+                None if has_folder => {
+                    format!("{what} de {name}: ninguna {place}. Puede ser de una biblioteca")
+                }
+                None => format!("{what} de {name}: ninguna {place}"),
+            };
+            self.announce(&format!("{message}{separator}{skipped}"));
             return;
         }
         if let [only] = found {
-            if search == Search::Definitions {
-                self.jump(only, false);
+            if search != Search::References {
+                self.jump(only, Some(search));
             } else {
-                let separator = if skipped.is_empty() { "" } else { ". " };
                 self.announce(&format!(
                     "No hay más referencias a {name}{separator}{skipped}"
                 ));
@@ -291,7 +317,12 @@ impl App {
                         None => format!("{name}, "),
                     }
                 });
-                format!("{file}línea {}: {}", l.line, l.text)
+                let doubt = if l.certain || certain == 0 {
+                    ""
+                } else {
+                    "posible, "
+                };
+                format!("{doubt}{file}línea {}: {}", l.line, l.text)
             })
             .collect();
         let more = if results.partial {
@@ -300,12 +331,13 @@ impl App {
             ""
         };
         let separator = if skipped.is_empty() { "" } else { ", " };
-        let title = format!(
-            "{what} de {name}: {}{more}{separator}{skipped}",
-            found.len()
-        );
+        let count = match found.len() - certain {
+            doubtful if certain > 0 && doubtful > 0 => format!("{certain} y {doubtful} posibles"),
+            _ => found.len().to_string(),
+        };
+        let title = format!("{what} de {name}: {count}{more}{separator}{skipped}");
         if let Some(index) = self.pick(&title, "&Resultados:", &labels) {
-            self.jump(&found[index], true);
+            self.jump(&found[index], None);
         }
     }
 
@@ -420,7 +452,11 @@ impl App {
         };
         let symbols = source.symbols();
         let caret = self.caret();
-        let major = symbols.iter().filter(|s| s.is_major());
+        let doc = self.doc();
+        // Lo contraído se salta entero.
+        let major = symbols
+            .iter()
+            .filter(|s| s.is_major() && !doc.editor.is_folded(s.start));
         let next = if forward {
             major.filter(|s| s.start > caret).min_by_key(|s| s.start)
         } else {
@@ -466,6 +502,51 @@ impl App {
         self.move_caret(position);
         let edge = if is_start { "Principio" } else { "Final" };
         self.announce_arrival(true, &format!("{edge}, "));
+    }
+
+    pub(super) fn toggle_block(&self) {
+        let doc = self.doc();
+        let editor = &doc.editor;
+        let caret = self.caret();
+        let message = if let Some(lines) = editor.folded_lines(caret) {
+            editor.unfold(caret);
+            format!("Bloque expandido, {}", plural(lines, "línea"))
+        } else {
+            let Some(source) = self.source() else {
+                return;
+            };
+            let Some(block) = source.block_lines(caret) else {
+                self.announce("El cursor no está en un bloque de varias líneas");
+                return;
+            };
+            if let Err(e) = editor.fold(block) {
+                self.error("No se pudo contraer el bloque.", &e.message());
+                return;
+            }
+            let lines = editor.folded_lines(self.caret()).unwrap_or_default();
+            let message = format!("Bloque contraído, {}", plural(lines, "línea"));
+            if self.caret() == caret {
+                message
+            } else {
+                format!("{message}. Ahora, {}", self.describe_line(self.caret()))
+            }
+        };
+        // El aviso ya lo dice: que no se repita al mirar la línea.
+        doc.seen_line.set(Some(editor.line_of(self.caret())));
+        self.announce(&message);
+    }
+
+    /// Al llegar a la cabecera de un bloque contraído, lo dice tras la línea.
+    pub(super) fn say_folded(&self) {
+        let doc = self.doc();
+        let caret = self.caret();
+        let line = Some(doc.editor.line_of(caret));
+        if doc.seen_line.replace(line) != line
+            && let Some(lines) = doc.editor.folded_lines(caret)
+        {
+            self.announcer
+                .add(&format!("Contraído, {}", plural(lines, "línea")));
+        }
     }
 
     pub(super) fn show_go_to_line(&self) {

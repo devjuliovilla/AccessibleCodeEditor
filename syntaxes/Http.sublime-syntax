@@ -1,0 +1,48 @@
+%YAML 1.2
+---
+# Peticiones de los archivos .http y .rest de Visual Studio y VS Code.
+name: HTTP
+file_extensions: [http, rest]
+scope: source.http
+contexts:
+  main:
+    - match: '^\s*(#|//).*$'
+      scope: comment.line.http
+    - match: '^\s*(@[\w.-]+)\s*(=)'
+      captures:
+        1: constant.other.http
+        2: keyword.operator.http
+    - match: '^\s*(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS|TRACE|CONNECT|GRAPHQL)\b'
+      scope: keyword.control.http
+    - match: '^\s*(HTTP/[\d.]+)\s+(\d{3})?'
+      captures:
+        1: keyword.control.http
+        2: constant.numeric.http
+    - match: '^([A-Za-z][\w-]*)(:)'
+      captures:
+        1: entity.name.tag.http
+        2: punctuation.separator.http
+    - include: values
+  values:
+    - match: '\{\{[^}\n]*\}\}'
+      scope: constant.other.http
+    - match: 'https?://[^\s{"]+'
+      scope: string.unquoted.http
+    - match: '("(?:[^"\\\n]|\\.)*")\s*(:)'
+      captures:
+        1: entity.name.tag.http
+        2: punctuation.separator.http
+    - match: '"'
+      scope: string.quoted.double.http
+      push:
+        - meta_scope: string.quoted.double.http
+        - match: '\\.'
+          scope: constant.character.escape.http
+        - match: '\{\{[^}\n]*\}\}'
+          scope: constant.other.http
+        - match: '"|$'
+          pop: true
+    - match: '\b(true|false|null)\b'
+      scope: constant.language.http
+    - match: '(?<![\w/.-])-?\d+(\.\d+)?\b(?![\w-])'
+      scope: constant.numeric.http
