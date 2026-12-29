@@ -124,7 +124,13 @@ impl Blocks {
             let (first, last) = (self.line(block.open), self.line(block.close.start));
             let header = self.line(hidden.start) - 1;
             let owner = self.line(block.owner).min(header);
-            let rank = if (header..=first).contains(&caret) {
+            // En Python, los parámetros pueden ocupar varias líneas de cabecera.
+            let title = if block.kind == Kind::Lines {
+                owner
+            } else {
+                header
+            };
+            let rank = if caret == title || (header..=first).contains(&caret) {
                 (false, usize::MAX - (last - first))
             } else if (owner..=last).contains(&caret) {
                 (true, last - owner)

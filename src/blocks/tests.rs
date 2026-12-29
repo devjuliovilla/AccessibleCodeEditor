@@ -148,6 +148,7 @@ fn indentation() {
         "    d: 2\n",
     );
     check("a.yml", "a:\n  b|:\n  - c\n  - e\nf: 1\n", "  - c\n  - e\n");
+    check("a.py", "de|f a(\n    b,\n) -> int:\n    c\n", "    c\n");
     check("a.rb", "def a\n  |b\nend\nc\n", "  b\nend\n");
 }
 
