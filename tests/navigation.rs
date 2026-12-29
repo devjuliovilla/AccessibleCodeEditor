@@ -64,6 +64,11 @@ impl Example {
         assert_eq!(found, [expected], "{around}");
     }
 
+    fn implementations(&self, file: &str, around: &str, expected: &[&str]) {
+        let found = self.search(Search::Implementations, file, around);
+        assert_eq!(found, expected, "{around}");
+    }
+
     fn references(&self, file: &str, around: &str, expected: &[&str]) {
         let found = self.search(Search::References, file, around);
         assert_eq!(found, expected, "{around}");
@@ -484,4 +489,65 @@ fn compare_with_the_compiler() {
         }
     }
     println!("{counts:#?}");
+}
+
+#[test]
+fn implementations_skip_interfaces_and_other_types() {
+    let e = Example::new("csharp");
+    let orders = "Servicios\\ServicioDePedidos.cs";
+    // Desde una llamada a la interfaz inyectada.
+    e.implementations(
+        orders,
+        "await avisador.|EnviarAsync",
+        &[
+            "Avisos: public Task EnviarAsync(Cliente cliente, string texto)",
+            "Avisos: public Task EnviarAsync(Cliente cliente, string texto) =>",
+        ],
+    );
+    // Desde el nombre de la interfaz, sus clases.
+    e.implementations(
+        "Servicios\\Avisos.cs",
+        "public interface |IAvisador",
+        &[
+            "Avisos: public class AvisadorPorCorreo : IAvisador",
+            "Avisos: public class AvisadorPorMensaje : IAvisador",
+        ],
+    );
+    // Genérica, y con una clase que hereda de otra que la implementa.
+    e.implementations(
+        "Datos\\Repositorios.cs",
+        "    void |Guardar(T entidad);",
+        &[
+            "Repositorios: public virtual void Guardar(T entidad)",
+            "Repositorios: public override void Guardar(Cliente entidad)",
+        ],
+    );
+    e.implementations(
+        "Datos\\Repositorios.cs",
+        "T? |Buscar(int id);",
+        &["Repositorios: public T? Buscar(int id) => _datos.TryGetValue(id, out var hallado) ? hallado : null;"],
+    );
+    // Desde la implementación no hay otra.
+    e.implementations(
+        "Datos\\Repositorios.cs",
+        "public override void |Guardar",
+        &[],
+    );
+    let e = Example::new("typescript");
+    e.implementations(
+        "src\\servicios\\avisos.ts",
+        "  |enviar(cliente: Cliente, texto: string): void;",
+        &[
+            "avisos: enviar(cliente: Cliente, texto: string): void {",
+            "avisos: enviar({ direccion: { ciudad } }: Cliente, texto: string): void {",
+        ],
+    );
+    e.implementations(
+        "src\\datos\\repositorios.ts",
+        "export interface |Repositorio<",
+        &[
+            "repositorios: export class RepositorioEnMemoria<T extends Entidad> implements Repositorio<T> {",
+            "repositorios: export default class RepositorioDeClientes extends RepositorioEnMemoria<Cliente> {",
+        ],
+    );
 }

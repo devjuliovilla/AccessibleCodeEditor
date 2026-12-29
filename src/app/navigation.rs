@@ -106,7 +106,8 @@ impl App {
         }
     }
 
-    fn jump(&self, location: &Location, from_dialog: bool) {
+    /// `search` falta si la persona eligió el resultado en una lista.
+    fn jump(&self, location: &Location, search: Option<Search>) {
         let here = self.place();
         let before = self.doc();
         if let Some(path) = &location.path
@@ -116,11 +117,11 @@ impl App {
         }
         self.remember(here);
         self.move_caret(location.start);
-        let same = Rc::ptr_eq(&before, &self.doc()) && !from_dialog;
-        let doubt = if location.certain || from_dialog {
-            ""
-        } else {
-            "Posible definición, "
+        let same = Rc::ptr_eq(&before, &self.doc()) && search.is_some();
+        let doubt = match search {
+            Some(Search::Implementations) if !location.certain => "Posible implementación, ",
+            Some(_) if !location.certain => "Posible definición, ",
+            _ => "",
         };
         self.announce_arrival(same, doubt);
     }
@@ -143,7 +144,10 @@ impl App {
                 self.announce(&format!("Ya estás en la definición de {}", target.name));
                 return;
             }
-            Search::Definitions => source.local_definition(&target).into_iter().collect(),
+            Search::Implementations if source.is_definition(&target) => Vec::new(),
+            Search::Definitions | Search::Implementations => {
+                source.local_definition(&target).into_iter().collect()
+            }
             Search::References => source.local_references(&target).unwrap_or_default(),
         };
         if !local.is_empty() {
@@ -263,6 +267,10 @@ impl App {
             Search::Definitions => "Definiciones",
             Search::References if certain == 0 && !found.is_empty() => "Referencias posibles",
             Search::References => "Referencias",
+            Search::Implementations if certain == 0 && !found.is_empty() => {
+                "Implementaciones posibles"
+            }
+            Search::Implementations => "Implementaciones",
         };
         let separator = if skipped.is_empty() { "" } else { ". " };
         if found.is_empty() {
@@ -275,6 +283,9 @@ impl App {
             let message = match &results.library {
                 Some(owner) if owner == name => format!("{name} no está {place}"),
                 Some(owner) => format!("{name} es de {owner}, que no está {place}"),
+                None if search == Search::Implementations && results.at_target => {
+                    format!("No hay otra implementación de {name}")
+                }
                 None if has_folder => {
                     format!("{what} de {name}: ninguna {place}. Puede ser de una biblioteca")
                 }
@@ -284,8 +295,8 @@ impl App {
             return;
         }
         if let [only] = found {
-            if search == Search::Definitions {
-                self.jump(only, false);
+            if search != Search::References {
+                self.jump(only, Some(search));
             } else {
                 self.announce(&format!(
                     "No hay más referencias a {name}{separator}{skipped}"
@@ -326,7 +337,7 @@ impl App {
         };
         let title = format!("{what} de {name}: {count}{more}{separator}{skipped}");
         if let Some(index) = self.pick(&title, "&Resultados:", &labels) {
-            self.jump(&found[index], true);
+            self.jump(&found[index], None);
         }
     }
 
@@ -441,7 +452,11 @@ impl App {
         };
         let symbols = source.symbols();
         let caret = self.caret();
-        let major = symbols.iter().filter(|s| s.is_major());
+        let doc = self.doc();
+        // Lo contraído se salta entero.
+        let major = symbols
+            .iter()
+            .filter(|s| s.is_major() && !doc.editor.is_folded(s.start));
         let next = if forward {
             major.filter(|s| s.start > caret).min_by_key(|s| s.start)
         } else {
@@ -487,6 +502,51 @@ impl App {
         self.move_caret(position);
         let edge = if is_start { "Principio" } else { "Final" };
         self.announce_arrival(true, &format!("{edge}, "));
+    }
+
+    pub(super) fn toggle_block(&self) {
+        let doc = self.doc();
+        let editor = &doc.editor;
+        let caret = self.caret();
+        let message = if let Some(lines) = editor.folded_lines(caret) {
+            editor.unfold(caret);
+            format!("Bloque expandido, {}", plural(lines, "línea"))
+        } else {
+            let Some(source) = self.source() else {
+                return;
+            };
+            let Some(block) = source.block_lines(caret) else {
+                self.announce("El cursor no está en un bloque de varias líneas");
+                return;
+            };
+            if let Err(e) = editor.fold(block) {
+                self.error("No se pudo contraer el bloque.", &e.message());
+                return;
+            }
+            let lines = editor.folded_lines(self.caret()).unwrap_or_default();
+            let message = format!("Bloque contraído, {}", plural(lines, "línea"));
+            if self.caret() == caret {
+                message
+            } else {
+                format!("{message}. Ahora, {}", self.describe_line(self.caret()))
+            }
+        };
+        // El aviso ya lo dice: que no se repita al mirar la línea.
+        doc.seen_line.set(Some(editor.line_of(self.caret())));
+        self.announce(&message);
+    }
+
+    /// Al llegar a la cabecera de un bloque contraído, lo dice tras la línea.
+    pub(super) fn say_folded(&self) {
+        let doc = self.doc();
+        let caret = self.caret();
+        let line = Some(doc.editor.line_of(caret));
+        if doc.seen_line.replace(line) != line
+            && let Some(lines) = doc.editor.folded_lines(caret)
+        {
+            self.announcer
+                .add(&format!("Contraído, {}", plural(lines, "línea")));
+        }
     }
 
     pub(super) fn show_go_to_line(&self) {

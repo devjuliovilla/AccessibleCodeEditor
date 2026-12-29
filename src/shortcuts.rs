@@ -311,6 +311,12 @@ pub const ACTIONS: &[Action] = &[
         &[shift(VK_F12)],
     ),
     action(
+        command::IMPLEMENTATION,
+        "irAImplementacion",
+        "Ir a la implementación",
+        &[ctrl(VK_F12)],
+    ),
+    action(
         command::SYMBOLS,
         "irASimbolo",
         "Ir a un símbolo del archivo",
@@ -339,6 +345,12 @@ pub const ACTIONS: &[Action] = &[
         "irAlBloque",
         "Ir al final o al principio del bloque",
         &[ctrl_shift(VK_B)],
+    ),
+    action(
+        command::FOLD,
+        "contraerBloque",
+        "Contraer o expandir el bloque",
+        &[then(ctrl(VK_M), ctrl(VK_M))],
     ),
     action(
         command::BACK,

@@ -4,6 +4,8 @@
 //! `RICHEDIT50W` y lo lee mediante su Text Object Model.
 
 use std::cell::Cell;
+use std::ops::Range;
+use std::rc::Rc;
 
 use windows::Win32::Foundation::{
     COLORREF, E_NOINTERFACE, HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
@@ -20,32 +22,34 @@ use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{CF_UNICODETEXT, RevokeDragDrop};
 use windows::Win32::UI::Controls::RichEdit::*;
 use windows::Win32::UI::Controls::{
-    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_LINESCROLL, EM_SCROLLCARET,
-    EM_SETREADONLY, EM_UNDO,
+    EM_CANUNDO, EM_EMPTYUNDOBUFFER, EM_GETFIRSTVISIBLELINE, EM_LINEINDEX, EM_LINESCROLL,
+    EM_SCROLLCARET, EM_SETREADONLY, EM_UNDO,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_HOME, VK_INSERT,
     VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
 };
-use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BSTR, HSTRING, IUnknown, Interface, Result, w};
 
 use crate::app::command;
 use crate::document::{CR, normalize};
+use crate::folds::{Folds, Move};
 use crate::highlight::Span;
 use crate::lines::Edit;
 
 const EM_SETEDITSTYLEEX: u32 = WM_USER + 275;
 const UTF16_CODEPAGE: u32 = 1200;
 const UNDO_LIMIT: usize = 10_000;
-const FONT_POINTS: i32 = 11;
+pub(crate) const FONT_POINTS: i32 = 11;
 
 pub struct Editor {
     hwnd: HWND,
     document: ITextDocument,
     /// Color del texto sin resaltar; `None` es el de Windows.
     foreground: Cell<Option<u32>>,
+    folds: Rc<Folds>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +87,7 @@ impl Editor {
             let document = text_document(hwnd)?;
             let editor = Self {
                 hwnd,
+                folds: Rc::new(Folds::new(hwnd, document.clone())),
                 document,
                 foreground: Cell::new(None),
             };
@@ -108,7 +113,13 @@ impl Editor {
         unsafe {
             // Arrastrar texto podría insertar formato u objetos.
             let _ = RevokeDragDrop(self.hwnd);
-            let _ = SetWindowSubclass(self.hwnd, Some(plain_text_keys), 1, 0);
+            let _ = SetWindowSubclass(
+                self.hwnd,
+                Some(plain_text_keys),
+                1,
+                // La ventana tiene su propia referencia hasta WM_NCDESTROY.
+                Rc::into_raw(self.folds.clone()) as usize,
+            );
         }
     }
 
@@ -197,7 +208,7 @@ impl Editor {
     }
 
     fn enable_events(&self) {
-        self.send(EM_SETEVENTMASK, 0, (ENM_CHANGE | ENM_SELCHANGE) as isize);
+        enable_events(self.hwnd);
     }
 
     fn send(&self, message: u32, wparam: usize, lparam: isize) -> isize {
@@ -295,7 +306,10 @@ impl Editor {
         }
     }
 
+    /// Si queda dentro de un bloque contraído, lo expande.
     pub fn select(&self, selection: Selection) {
+        self.folds
+            .reveal(selection.start as i32, selection.end as i32);
         let range = CHARRANGE {
             cpMin: selection.start as i32,
             cpMax: selection.end as i32,
@@ -312,16 +326,65 @@ impl Editor {
     /// Desplaza la vista sin mover el cursor.
     pub fn scroll_lines(&self, lines: isize) {
         self.send(EM_LINESCROLL, 0, lines);
+        // Las líneas contraídas apenas ocupan: se pasan todas a la vez.
+        while let Some(rest) = self.folded_rows(lines > 0) {
+            let before = self.send(EM_GETFIRSTVISIBLELINE, 0, 0);
+            self.send(EM_LINESCROLL, 0, rest);
+            if self.send(EM_GETFIRSTVISIBLELINE, 0, 0) == before {
+                break;
+            }
+        }
+    }
+
+    /// Filas que faltan para sacar de lo alto de la vista un bloque contraído.
+    fn folded_rows(&self, down: bool) -> Option<isize> {
+        if self.folds.is_empty() {
+            return None;
+        }
+        let row = self.send(EM_GETFIRSTVISIBLELINE, 0, 0);
+        let top = self.send(EM_LINEINDEX, row as usize, 0) as i32;
+        let (start, end) = self.folds.around(top)?;
+        let target = if down { end } else { start - 1 };
+        Some(self.send(EM_EXLINEFROMCHAR, 0, target as isize) - row)
+    }
+
+    /// Contrae líneas enteras. La anterior queda como cabecera.
+    pub fn fold(&self, lines: Range<usize>) -> Result<()> {
+        self.folds.fold(lines.start as i32, lines.end as i32)?;
+        self.send(EM_SCROLLCARET, 0, 0);
+        Ok(())
+    }
+
+    /// Expande el bloque cuya cabecera es la línea de la posición.
+    pub fn unfold(&self, position: usize) {
+        if let Some(span) = self.folds.below(position as i32) {
+            self.folds.unfold(|start, end| (start, end) == span);
+            self.send(EM_SCROLLCARET, 0, 0);
+        }
+    }
+
+    /// Líneas contraídas bajo la línea de la posición.
+    pub fn folded_lines(&self, position: usize) -> Option<usize> {
+        let (start, end) = self.folds.below(position as i32)?;
+        let last = (end - 1).max(start) as usize;
+        Some(self.line_of(last) - self.line_of(start as usize) + 1)
+    }
+
+    /// La posición está dentro de un bloque contraído.
+    pub fn is_folded(&self, position: usize) -> bool {
+        self.folds.contains(position as i32)
     }
 
     /// Aplica una sustitución como una sola acción de deshacer.
     pub fn apply(&self, edit: &Edit) -> Result<()> {
+        self.folds.before_edit(edit.start as i32, edit.end as i32);
         // SAFETY: objetos COM del hilo de interfaz.
         unsafe {
             self.document
                 .Range(edit.start as i32, edit.end as i32)?
                 .SetText(&BSTR::from_wide(&edit.text))?;
         }
+        self.folds.after_edit();
         self.show(edit.selection);
         Ok(())
     }
@@ -369,11 +432,11 @@ impl Editor {
 
     /// Inserta texto plano sobre la selección, como una sola acción de deshacer.
     pub fn insert(&self, text: &[u16]) {
-        insert_plain(self.hwnd, text);
+        insert_plain(self.hwnd, &self.folds, text);
     }
 
     pub fn paste(&self) {
-        paste_plain(self.hwnd);
+        paste_plain(self.hwnd, &self.folds);
     }
 
     pub fn copy(&self) {
@@ -385,11 +448,20 @@ impl Editor {
     }
 
     pub fn undo(&self) -> bool {
-        self.send(EM_UNDO, 0, 0) != 0
+        let done = self.send(EM_UNDO, 0, 0) != 0;
+        self.after_history();
+        done
     }
 
     pub fn redo(&self) -> bool {
-        self.send(EM_REDO, 0, 0) != 0
+        let done = self.send(EM_REDO, 0, 0) != 0;
+        self.after_history();
+        done
+    }
+
+    fn after_history(&self) {
+        self.folds.after_edit();
+        self.folds.leave(i32::MAX, Move::Other);
     }
 
     pub fn can_undo(&self) -> bool {
@@ -409,16 +481,11 @@ impl Editor {
     pub fn paint(&self) -> Result<Painter<'_>> {
         // SAFETY: objetos COM del hilo de interfaz.
         unsafe {
-            // Lo que puede fallar va antes de callar los avisos: `Painter` es
-            // quien los reactiva.
-            let painter = Painter {
+            Ok(Painter {
                 editor: self,
                 range: self.document.Range(0, 0)?,
-            };
-            self.send(EM_SETEVENTMASK, 0, 0);
-            let _ = self.document.Undo(tomSuspend.0);
-            let _ = self.document.Freeze();
-            Ok(painter)
+                _pause: Pause::new(self.hwnd, &self.document)?,
+            })
         }
     }
 }
@@ -427,6 +494,28 @@ impl Editor {
 pub struct Painter<'a> {
     editor: &'a Editor,
     range: ITextRange,
+    _pause: Pause,
+}
+
+/// Pausa de la pantalla, de los avisos y del historial de deshacer.
+pub(crate) struct Pause {
+    hwnd: HWND,
+    document: ITextDocument,
+}
+
+impl Pause {
+    pub fn new(hwnd: HWND, document: &ITextDocument) -> Result<Self> {
+        // SAFETY: objetos COM y ventana del hilo de interfaz.
+        unsafe {
+            SendMessageW(hwnd, EM_SETEVENTMASK, None, None);
+            let _ = document.Undo(tomSuspend.0);
+            let _ = document.Freeze();
+        }
+        Ok(Self {
+            hwnd,
+            document: document.clone(),
+        })
+    }
 }
 
 impl Painter<'_> {
@@ -451,15 +540,21 @@ impl Painter<'_> {
     }
 }
 
-impl Drop for Painter<'_> {
+impl Drop for Pause {
     fn drop(&mut self) {
-        // SAFETY: deshace las dos pausas de `Editor::paint`.
+        // SAFETY: deshace las dos pausas de `new`.
         unsafe {
-            let _ = self.editor.document.Unfreeze();
-            let _ = self.editor.document.Undo(tomResume.0);
+            let _ = self.document.Unfreeze();
+            let _ = self.document.Undo(tomResume.0);
         }
-        self.editor.enable_events();
+        enable_events(self.hwnd);
     }
+}
+
+fn enable_events(hwnd: HWND) {
+    let events = LPARAM((ENM_CHANGE | ENM_SELCHANGE) as isize);
+    // SAFETY: mensaje sin punteros a una ventana propia.
+    unsafe { SendMessageW(hwnd, EM_SETEVENTMASK, None, Some(events)) };
 }
 
 /// Entrega el texto a EM_STREAMIN. `cookie` apunta al trozo pendiente.
@@ -494,7 +589,8 @@ fn text_document(hwnd: HWND) -> Result<ITextDocument> {
 
 /// Sustituye la selección. No se usa EM_REPLACESEL porque interpreta como
 /// formato el texto que empieza por `{\\rtf`.
-fn insert_plain(hwnd: HWND, text: &[u16]) {
+fn insert_plain(hwnd: HWND, folds: &Folds, text: &[u16]) {
+    folds.before_replacing_selection();
     let mut text = normalize(text);
     // RichEdit no puede conservar estos separadores; se vuelven saltos normales.
     for unit in &mut text {
@@ -514,9 +610,10 @@ fn insert_plain(hwnd: HWND, text: &[u16]) {
             let _ = selection.ScrollIntoView(tomEnd.0);
         }
     }
+    folds.after_edit();
 }
 
-fn paste_plain(hwnd: HWND) {
+fn paste_plain(hwnd: HWND, folds: &Folds) {
     // SAFETY: el portapapeles se cierra siempre y el bloque se lee dentro de su
     // tamaño real mientras está bloqueado.
     let text = unsafe {
@@ -546,7 +643,7 @@ fn paste_plain(hwnd: HWND) {
         // SAFETY: consulta sin efectos sobre una ventana propia.
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
         if style & ES_READONLY == 0 {
-            insert_plain(hwnd, &text);
+            insert_plain(hwnd, folds, &text);
         }
     }
 }
@@ -576,7 +673,7 @@ fn is_blank(unit: u16) -> bool {
 }
 
 /// Salto de línea que repite la sangría de la línea actual.
-fn new_line(hwnd: HWND) {
+fn new_line(hwnd: HWND, folds: &Folds) {
     // SAFETY: consulta sin efectos sobre una ventana propia.
     if unsafe { GetWindowLongW(hwnd, GWL_STYLE) } & ES_READONLY != 0 {
         return;
@@ -588,11 +685,11 @@ fn new_line(hwnd: HWND) {
             leading_whitespace(&document, caret, caret)
         })
         .map_or_else(|_| Vec::new(), |(_, lead)| lead);
-    insert_plain(hwnd, &[&[CR], lead.as_slice()].concat());
+    insert_plain(hwnd, folds, &[&[CR], lead.as_slice()].concat());
 }
 
 /// Extremo fijo y extremo que se mueve de la selección.
-fn selection_ends(selection: &ITextSelection) -> Result<(i32, i32)> {
+pub(crate) fn selection_ends(selection: &ITextSelection) -> Result<(i32, i32)> {
     // SAFETY: objeto COM del hilo de interfaz.
     unsafe {
         let (low, high) = (selection.GetStart()?, selection.GetEnd()?);
@@ -767,19 +864,36 @@ unsafe extern "system" fn plain_text_keys(
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _id: usize,
-    _data: usize,
+    id: usize,
+    data: usize,
 ) -> LRESULT {
+    if message == WM_NCDESTROY {
+        // SAFETY: es la referencia que se entregó al instalar esta función y ya
+        // no llegan más mensajes.
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(plain_text_keys), id);
+            drop(Rc::from_raw(data as *const Folds));
+            return DefSubclassProc(hwnd, message, wparam, lparam);
+        }
+    }
+    // SAFETY: la referencia vive hasta WM_NCDESTROY.
+    let folds = unsafe { &*(data as *const Folds) };
     let handled = match message {
         WM_PASTE => {
-            paste_plain(hwnd);
+            paste_plain(hwnd, folds);
             true
+        }
+        WM_CUT => {
+            folds.before_replacing_selection();
+            false
         }
         WM_KEYDOWN => {
             let key = VIRTUAL_KEY(wparam.0 as u16);
             let (ctrl, shift, alt) = (is_down(VK_CONTROL), is_down(VK_SHIFT), is_down(VK_MENU));
             // AltGr llega como Ctrl+Alt y escribe signos como { } [ ] \ @.
-            if ctrl && !alt {
+            if ctrl && !alt && matches!(key, VK_DELETE | VK_BACK) {
+                folds.before_deleting(key == VK_DELETE, true)
+            } else if ctrl && !alt {
                 !matches!(
                     key,
                     VK_LEFT
@@ -790,8 +904,6 @@ unsafe extern "system" fn plain_text_keys(
                         | VK_END
                         | VK_PRIOR
                         | VK_NEXT
-                        | VK_BACK
-                        | VK_DELETE
                         | VK_INSERT
                         | VK_CONTROL
                         | VK_SHIFT
@@ -799,13 +911,15 @@ unsafe extern "system" fn plain_text_keys(
             } else if key == VK_INSERT {
                 // Insert es tecla de NVDA; no debe activar la sobrescritura.
                 if shift {
-                    paste_plain(hwnd);
+                    paste_plain(hwnd, folds);
                 }
                 true
             } else if key == VK_RETURN && !alt {
                 // Con o sin Mayús: RichEdit pondría un tabulador vertical.
-                new_line(hwnd);
+                new_line(hwnd, folds);
                 true
+            } else if !alt && matches!(key, VK_DELETE | VK_BACK) {
+                folds.before_deleting(key == VK_DELETE, false)
             } else {
                 !alt && ((key == VK_HOME && smart_home(hwnd, shift))
                     || (key == VK_END && shift && select_to_line_end(hwnd)))
@@ -815,7 +929,11 @@ unsafe extern "system" fn plain_text_keys(
             // Intro ya se atendió en WM_KEYDOWN.
             0x08 => false,
             0x09 => tab(hwnd),
-            code => code < 0x20 || code == 0x7F,
+            code if code < 0x20 || code == 0x7F => true,
+            _ => {
+                folds.before_replacing_selection();
+                false
+            }
         },
         // Alt+X convertiría un código hexadecimal en carácter.
         WM_SYSKEYDOWN => wparam.0 == usize::from(b'X'),
@@ -824,8 +942,23 @@ unsafe extern "system" fn plain_text_keys(
     if handled {
         return LRESULT(0);
     }
+    let moves = match (message, VIRTUAL_KEY(wparam.0 as u16)) {
+        (WM_KEYDOWN, VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT) => Some(Move::Lines),
+        (WM_KEYDOWN, VK_LEFT | VK_RIGHT | VK_HOME | VK_END) | (WM_LBUTTONUP, _) => {
+            Some(Move::Other)
+        }
+        _ => None,
+    };
+    let moves = moves.filter(|_| !folds.is_empty());
+    let before = moves.and_then(|_| folds.selection());
     // SAFETY: se reenvía el mensaje sin modificar.
-    unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    let answer = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+    if let (Some(how), Some((_, caret))) = (moves, before) {
+        folds.leave(caret, how);
+    } else if matches!(message, WM_CHAR | WM_KEYDOWN) {
+        folds.after_typing();
+    }
+    answer
 }
 
 /// Rectángulo cliente de una ventana.

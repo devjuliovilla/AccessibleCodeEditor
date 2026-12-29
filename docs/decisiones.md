@@ -263,3 +263,17 @@ Los proyectos de tests/ejemplos tienen interfaces, inyección de dependencias y 
 La prueba compare_with_the_compiler de tests/navigation.rs repite esa comparación a partir de una lista de respuestas.
 
 Límites conocidos: objetos sin tipo en JavaScript, tipos calculados de TypeScript y sobrecargas que solo se distinguen por tipos de una biblioteca.
+
+Ir a la implementación usa las mismas reglas. Busca los tipos que heredan, directa o indirectamente, y en cada uno el miembro que se usaría de verdad, aunque venga de una clase base. No muestra interfaces, métodos abstractos ni el lugar donde ya está el cursor. En TypeScript solo cuenta lo que declara implements o extends.
+
+## Bloques contraídos
+
+El texto contraído no se marca como oculto. Se probó: RichEdit lo quita al copiar, y se perdería código sin avisar. En su lugar, las líneas contraídas quedan con letra de 1 punto e interlineado mínimo, y el editor lleva el cursor al otro lado cuando una flecha entra en ellas.
+
+Contraer no entra en Deshacer ni marca el archivo como modificado. Nada contraído se cambia sin verse: antes de una edición que lo toque, se expande. Supr al final de la cabecera y Retroceso justo debajo solo expanden, sin borrar.
+
+Después de deshacer, rehacer o pegar se repasa la altura de todas las líneas, porque RichEdit puede devolver texto con la altura que tenía o copiar la de la línea vecina.
+
+Contraer un bloque tarda unos milisegundos, además del análisis del archivo: unos 20 ms por cada 10 000 letras en la versión de pruebas.
+
+Límites conocidos: la lectura continua y el cursor de revisión de NVDA sí pasan por las líneas contraídas, porque el control las sigue teniendo. Los bloques contraídos no se recuerdan al cerrar el archivo. Solo funciona en los lenguajes con navegación de código.

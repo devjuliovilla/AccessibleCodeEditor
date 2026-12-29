@@ -90,11 +90,13 @@ Ctrl+K y después Ctrl+M eligen el lenguaje del documento. En el menú Editar es
 
 Funciona en C#, TypeScript, JavaScript, TSX y JSX.
 
-F12 va a la definición del nombre en el que está el cursor, aunque esté en otro archivo de la carpeta. Mayús+F12 busca sus referencias. Alt+Flecha izquierda vuelve a donde estabas y Alt+Flecha derecha avanza.
+F12 va a la definición del nombre en el que está el cursor, aunque esté en otro archivo de la carpeta. Ctrl+F12 va a la implementación: desde una interfaz o uno de sus métodos, a las clases que la implementan. Mayús+F12 busca sus referencias. Alt+Flecha izquierda vuelve a donde estabas y Alt+Flecha derecha avanza.
 
 Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+Av Pág y Alt+Re Pág van al método o clase siguiente y anterior.
 
 Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
+
+Ctrl+M Ctrl+M contrae el bloque donde está el cursor, o lo expande si ya está contraído. La cabecera queda a la vista y las flechas saltan lo contraído. Al llegar a la cabecera se oye cuántas líneas hay contraídas. El texto no cambia: se guarda y se copia completo. Buscar o saltar a algo contraído lo expande, y también borrar algo que lo toque.
 
 El editor deduce el tipo de lo que hay antes del punto. Con una interfaz inyectada, F12 va a la interfaz. Las referencias incluyen sus implementaciones y dejan fuera los métodos de otras clases que se llaman igual.
 

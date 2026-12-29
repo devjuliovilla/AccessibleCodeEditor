@@ -116,6 +116,7 @@ pub struct Location {
 pub enum Search {
     Definitions,
     References,
+    Implementations,
 }
 
 pub struct Source {
@@ -388,6 +389,73 @@ impl Source {
         }
     }
 
+    /// Líneas que se contraen con el cursor en una posición: las del bloque más
+    /// cercano entre llaves, sin la cabecera.
+    pub fn block_lines(&self, position: usize) -> Option<Range<usize>> {
+        let caret = self.line(position);
+        let line_start = |line: usize| match line {
+            0 | 1 => 0,
+            _ => self.breaks.get(line - 2).map_or(self.text.len(), |b| b + 1),
+        };
+        let is_blank = |range: Range<usize>| {
+            let mut units = self.text[range].iter();
+            units.all(|&u| char::from_u32(u.into()).is_some_and(char::is_whitespace))
+        };
+        let mut best: Option<((bool, usize), Range<usize>)> = None;
+        visit(&self.tree, |open, ancestors| {
+            let Some(block) = ancestors.last().filter(|_| open.kind() == "{") else {
+                return;
+            };
+            let count = block.child_count();
+            let close = (0..count).rev().find_map(|i| {
+                let child = block.child(i)?;
+                (child.kind() == "}" && !child.is_missing()).then_some(child)
+            });
+            let Some(close) = close else { return };
+            let (open, close) = (span(open).start, span(close));
+            let (first, last) = (self.line(open), self.line(close.start));
+            if first == last {
+                return;
+            }
+            // Con la llave en su propia línea, la cabecera es la de encima.
+            let is_alone = first > 1
+                && is_blank(line_start(first)..open)
+                && !is_blank(line_start(first - 1)..line_start(first));
+            let start = line_start(if is_alone { first } else { first + 1 });
+            // `} else {` y similares se quedan a la vista.
+            let next = line_start(last + 1);
+            let closing = b";,)] \t\n".map(u16::from);
+            let is_closed = self.text[close.end..next]
+                .iter()
+                .all(|u| closing.contains(u));
+            let end = if is_closed { next } else { line_start(last) };
+            if start >= end {
+                return;
+            }
+            // La declaración puede empezar varias líneas antes de la llave.
+            let owner = ancestors.iter().rev().nth(1).filter(|o| {
+                o.parent().is_some()
+                    && o.child(0)
+                        .is_none_or(|c| c.id() != block.id() && c.kind() != "{")
+            });
+            let owner = owner.map_or(first, |o| self.line(span(*o).start));
+            let header = self.line(start) - 1;
+            // En una cabecera, el bloque más grande que empieza en ella; si no,
+            // el más pequeño que contiene el cursor.
+            let rank = if (header..=first).contains(&caret) {
+                (false, usize::MAX - (last - first))
+            } else if (owner.min(header)..=last).contains(&caret) {
+                (true, last - owner.min(header))
+            } else {
+                return;
+            };
+            if best.as_ref().is_none_or(|b| rank < b.0) {
+                best = Some((rank, start..end));
+            }
+        });
+        best.map(|b| b.1)
+    }
+
     /// Desde un delimitador, su pareja. Desde otro sitio, el final del bloque
     /// que lo contiene. Devuelve la posición y si es un principio.
     pub fn block_edge(&self, position: usize) -> Option<(usize, bool)> {
@@ -658,6 +726,8 @@ pub struct Results {
     pub skipped: usize,
     /// El nombre es de este tipo, que no está en la carpeta.
     pub library: Option<String>,
+    /// Lo que hay bajo el cursor también cumplía, y no se incluye.
+    pub at_target: bool,
 }
 
 /// Busca en la carpeta. `open` tiene el texto de los documentos con cambios sin
@@ -692,7 +762,18 @@ pub fn search(
         }
         (Search::Definitions, Answer::Unknown) => named_definitions(&project, &target),
         (Search::References, answer) => references(&project, &target, answer),
+        (Search::Implementations, Answer::Library(name)) => {
+            results.library = Some(name);
+            Vec::new()
+        }
+        (Search::Implementations, Answer::Found(found)) => implementations(&project, &found),
+        (Search::Implementations, Answer::Unknown) => named_definitions(&project, &target),
     };
+    if search == Search::Implementations {
+        let before = found.len();
+        found.retain(|l| l.start != target.start || l.path != project.current.path);
+        results.at_target = found.len() < before;
+    }
     found.sort_by(|a, b| (!a.certain, &a.path, a.start).cmp(&(!b.certain, &b.path, b.start)));
     found.dedup();
     results.partial = found.len() > MAX_LOCATIONS;
@@ -728,6 +809,132 @@ fn named_definitions(project: &Project, target: &Target) -> Vec<Location> {
         found.retain(is_function);
     }
     found
+}
+
+/// Tiene código propio, no solo la firma.
+fn is_implemented(found: &Found) -> bool {
+    let Some(node) = found.node() else {
+        return false;
+    };
+    let is_contract = |d: &Declared| matches!(d.get().kind, "interfaz" | "tipo");
+    if found.owner.as_ref().is_some_and(is_contract) {
+        // C# admite métodos con cuerpo en una interfaz.
+        return node.child_by_field_name("body").is_some();
+    }
+    let is_abstract = |n: Node| n.kind() == "abstract" || found.file.text(n) == "abstract";
+    let mut cursor = node.walk();
+    !matches!(
+        node.kind(),
+        "abstract_method_signature" | "method_signature" | "function_signature"
+    ) && !node
+        .children(&mut cursor)
+        .any(|n| matches!(n.kind(), "modifier" | "abstract") && is_abstract(n))
+}
+
+/// El tipo y todos los que heredan de él, directa o indirectamente.
+fn descendants(project: &Project, resolver: &Resolver, root: &Declared) -> Vec<Declared> {
+    let key = |d: &Declared| (d.file.id, d.get().start);
+    // Las demás partes de una clase parcial también cuentan.
+    let parts = |d: &Declared| match resolver.itself(d) {
+        Type::Named(named) => resolver.declared(&named),
+        _ => Vec::new(),
+    };
+    let mut known: HashSet<Key> = HashSet::new();
+    let mut found = Vec::new();
+    let mut recent = vec![root.clone()];
+    recent.extend(parts(root));
+    loop {
+        recent.retain(|d| known.insert(key(d)));
+        if recent.is_empty() || project.is_cancelled() {
+            return found;
+        }
+        let names: HashSet<String> = recent.iter().map(|d| d.get().name.clone()).collect();
+        found.append(&mut recent);
+        let names: Vec<[&str; 1]> = names.iter().map(|n| [n.as_str()]).collect();
+        let names: Vec<&[&str]> = names.iter().map(<[&str; 1]>::as_slice).collect();
+        let files = project.containing(&names);
+        let each = project.each(files.len(), |i| {
+            let resolver = Resolver::new(project);
+            let inherits = |d: &Declared| {
+                let mut bases = resolver.bases(d).into_iter();
+                bases.any(|base| match base {
+                    Type::Named(named) => {
+                        let declared = resolver.declared(&named);
+                        declared.iter().any(|b| known.contains(&key(b)))
+                    }
+                    _ => false,
+                })
+            };
+            let symbols = files[i].symbols.iter().enumerate();
+            symbols
+                .filter(|(_, s)| s.role == Role::Type)
+                .map(|(symbol, _)| Declared {
+                    file: files[i].clone(),
+                    symbol,
+                })
+                .filter(|d| !known.contains(&key(d)) && inherits(d))
+                .collect::<Vec<_>>()
+        });
+        for declared in each.into_iter().flatten() {
+            recent.extend(parts(&declared));
+            recent.push(declared);
+        }
+    }
+}
+
+/// Clases que implementan un tipo, o métodos y propiedades que implementan o
+/// sustituyen a otro.
+fn implementations(project: &Project, wanted: &[Found]) -> Vec<Location> {
+    let resolver = Resolver::new(project);
+    let mut locations = Vec::new();
+    for target in wanted {
+        let start = target.start;
+        let index = target.file.symbols.iter().position(|s| s.start == start);
+        let own = index.map(|symbol| Declared {
+            file: target.file.clone(),
+            symbol,
+        });
+        let is_member = matches!(target.role, Role::Function | Role::Member);
+        match (own, &target.owner) {
+            (Some(own), _) if target.role == Role::Type => {
+                let types = descendants(project, &resolver, &own);
+                let classes = types
+                    .iter()
+                    .filter(|d| !matches!(d.get().kind, "interfaz" | "tipo"));
+                locations.extend(
+                    classes.map(|d| locate(&resolver.found(&d.file, d.symbol, Vec::new()))),
+                );
+            }
+            (Some(own), Some(owner)) if is_member => {
+                let name = &own.get().name;
+                let count = resolver.parameters(target).len();
+                let signature = |f: &Found| -> Vec<Option<String>> {
+                    let types = resolver.parameters(f).into_iter();
+                    types
+                        .map(|p| Some(f.file.text(p.child_by_field_name("type")?)))
+                        .collect()
+                };
+                let is_csharp = project.language() == Language::CSharp;
+                for heir in descendants(project, &resolver, owner) {
+                    let mut members = resolver.members(&resolver.itself(&heir), name).found();
+                    // En TypeScript se pueden omitir los últimos parámetros.
+                    members.retain(|m| {
+                        is_implemented(m)
+                            && (!is_csharp
+                                || m.role == target.role && resolver.parameters(m).len() == count)
+                    });
+                    // Entre sobrecargas, la que coincide si alguna lo hace.
+                    let same = signature(target);
+                    if members.iter().any(|m| signature(m) == same) {
+                        members.retain(|m| signature(m) == same);
+                    }
+                    locations.extend(members.iter().map(locate));
+                }
+            }
+            _ => locations.push(locate(target)),
+        }
+    }
+    locations
 }
 
 /// Identifica una declaración: archivo y posición.
@@ -937,6 +1144,45 @@ mod tests {
         let results = super::search(request, &[], &HashMap::new(), &AtomicBool::new(false));
         let certain = results.locations.iter().filter(|l| l.certain);
         certain.map(|l| l.start).collect()
+    }
+
+    /// Texto que se contrae con el cursor en `|`.
+    fn folded(language: Language, text: &str) -> Option<String> {
+        let at = text.find('|').unwrap();
+        let text = text.replace('|', "");
+        let lines = source(language, &text).block_lines(at)?;
+        Some(text[lines].to_owned())
+    }
+
+    #[test]
+    fn blocks_fold_whole_lines_below_their_header() {
+        let cs = |text: &str| folded(Language::CSharp, text);
+        let ts = |text: &str| folded(Language::TypeScript, text);
+        let body = "  {\r    a();\r  }\r";
+        // Desde la cabecera, desde dentro y desde una cabecera de varias líneas.
+        for text in [
+            "class A\r{\r  void |F()\r  {\r    a();\r  }\r}\r",
+            "class A\r{\r  void F()\r  {\r    a|();\r  }\r}\r",
+            "class A\r{\r  void F()\r  {\r    a();\r  }|\r}\r",
+            "class A\r{\r  [Ru|ta]\r  void F()\r  {\r    a();\r  }\r}\r",
+        ] {
+            assert_eq!(cs(text).as_deref(), Some(body), "{text}");
+        }
+        let class = cs("class |A\r{\r  void F()\r  {\r  }\r}");
+        assert_eq!(class.as_deref(), Some("{\r  void F()\r  {\r  }\r}"));
+        // Con la llave en la cabecera.
+        let ts_if = "function f() {\r  if (a) {\r    b();\r  } else {\r    c();\r  }\r}\r";
+        let at = |part: &str| ts(&ts_if.replacen(part, &format!("|{part}"), 1));
+        assert_eq!(at("b()").as_deref(), Some("    b();\r"));
+        assert_eq!(at("else").as_deref(), Some("    c();\r  }\r"));
+        assert_eq!(at("c()").as_deref(), Some("    c();\r  }\r"));
+        assert_eq!(
+            ts("x|(() => {\r  a();\r});\r").as_deref(),
+            Some("  a();\r});\r")
+        );
+        // De una sola línea, nada.
+        assert_eq!(ts("|function f() { return 1; }\r"), None);
+        assert_eq!(ts("|let a = 1;\r"), None);
     }
 
     #[test]

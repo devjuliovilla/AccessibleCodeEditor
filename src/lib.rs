@@ -7,6 +7,7 @@ pub mod dialogs;
 pub mod document;
 pub mod editor;
 pub mod files;
+mod folds;
 pub mod form;
 pub mod highlight;
 pub mod lines;

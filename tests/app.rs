@@ -1307,7 +1307,7 @@ fn two_step_shortcut_opens_the_folder_dialog() {
     let ctrl = [VK_CONTROL];
     // El primer paso no tiene efecto visible: se da tiempo a que se lea.
     let settle = || {
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(300));
         true
     };
     // Un segundo paso sin acción no hace nada ni escribe en el texto.
@@ -1849,6 +1849,70 @@ fn doubts_and_libraries_are_spoken() {
     app.wait_title(&folder.title("b.cs"));
     let mut said = heard.iter();
     assert!(said.any(|t| t.starts_with("Posible definición, b.cs")));
+}
+
+#[test]
+fn folding_and_implementations_are_spoken() {
+    let folder = TempFolder::new("contraer", &["x.txt"]);
+    let text = "interface I\n{\n    void Uno();\n}\nclass A : I\n{\n    public void Uno()\n    {\n        int b;\n    }\n}\nclass C { void F(I i) { i.Uno(); } }\n";
+    let path = folder.0.join("a.cs");
+    fs::write(&path, text).unwrap();
+    let paths = [&*folder.0, &*path];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let expect = |expected: &str| {
+        let until = Instant::now() + WAIT;
+        let mut said = Vec::new();
+        while !said.iter().any(|t| t == expected) {
+            let left = until.saturating_duration_since(Instant::now());
+            match heard.recv_timeout(left) {
+                Ok(t) => said.push(t),
+                Err(_) => panic!("no se oyó {expected:?}, sino {said:?}"),
+            }
+        }
+    };
+    let go = |part: &str| {
+        let at = i32::try_from(text.find(part).unwrap()).unwrap();
+        app.select(at, at);
+        at
+    };
+    go("Uno(); }");
+    app.command(command::IMPLEMENTATION);
+    expect("línea 7: public void Uno()");
+    app.command(command::IMPLEMENTATION);
+    expect("No hay otra implementación de Uno");
+    go("int b");
+    app.command(command::FOLD);
+    expect("Bloque contraído, 3 líneas. Ahora, línea 7: public void Uno()");
+    // Se sale y se vuelve con las flechas.
+    app.key(
+        app.editor(),
+        windows::Win32::UI::Input::KeyboardAndMouse::VK_UP,
+    );
+    std::thread::sleep(Duration::from_millis(400));
+    app.key(app.editor(), VK_DOWN);
+    expect("Contraído, 3 líneas");
+    app.command(command::SAVE);
+    assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    app.command(command::FOLD);
+    expect("Bloque expandido, 3 líneas");
+    app.command(command::FOLD);
+    expect("Bloque contraído, 3 líneas");
+    // Supr al final de la cabecera avisa y no borra.
+    let at = go("()\n    {") + 2;
+    app.select(at, at);
+    app.key(
+        app.editor(),
+        windows::Win32::UI::Input::KeyboardAndMouse::VK_DELETE,
+    );
+    expect("Bloque expandido");
+    app.wait_text(&text.replace('\n', "\r"));
 }
 
 #[test]

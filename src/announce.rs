@@ -41,14 +41,24 @@ impl Announcer {
         Self(Source(window.0 as usize).into())
     }
 
+    /// Sustituye al aviso anterior.
     pub fn say(&self, text: &str) {
+        self.raise(text, NotificationProcessing_ImportantMostRecent);
+    }
+
+    /// Se oye detrás de lo que se esté diciendo, sin cortarlo.
+    pub fn add(&self, text: &str) {
+        self.raise(text, NotificationProcessing_All);
+    }
+
+    fn raise(&self, text: &str, processing: NotificationProcessing) {
         // SAFETY: el proveedor vive tanto como `self`.
         // Un fallo solo significa que no hay lector escuchando.
         let _ = unsafe {
             UiaRaiseNotificationEvent(
                 &self.0,
                 NotificationKind_ActionCompleted,
-                NotificationProcessing_ImportantMostRecent,
+                processing,
                 &BSTR::from(text),
                 &BSTR::from("AccessibleCodeEditor.Estado"),
             )

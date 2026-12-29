@@ -111,6 +111,7 @@ pub mod command {
     pub const ZOOM_OUT: u16 = 305;
     pub const ZOOM_RESET: u16 = 306;
     pub const LANGUAGE: u16 = 307;
+    pub const FOLD: u16 = 308;
     pub const GO_START: u16 = 401;
     pub const GO_END: u16 = 402;
     pub const REPORT: u16 = 403;
@@ -134,6 +135,9 @@ pub mod command {
     pub const PREVIOUS_SYMBOL: u16 = 420;
     pub const CONTEXT: u16 = 421;
     pub const BLOCK: u16 = 422;
+    pub const IMPLEMENTATION: u16 = 423;
+    /// Se expandió un bloque al editar o saltar dentro de él.
+    pub const BLOCK_OPENED: u16 = 424;
     /// Primeros pasos de los atajos de dos.
     pub const PREFIX: u16 = 600;
     pub const PREFIX_LAST: u16 = 699;
@@ -257,6 +261,8 @@ struct Doc {
     locked: Cell<bool>,
     /// Falta llevar la vista al cursor recuperado: oculto no se desplaza.
     scroll_to_caret: Cell<bool>,
+    /// Línea del cursor la última vez que se miró si tiene algo contraído.
+    seen_line: Cell<Option<usize>>,
 }
 
 impl Doc {
@@ -293,6 +299,7 @@ impl Doc {
             chosen_language: RefCell::default(),
             locked: Cell::new(false),
             scroll_to_caret: Cell::new(false),
+            seen_line: Cell::new(None),
         }))
     }
 
@@ -815,6 +822,9 @@ impl App {
             command::SYMBOLS => self.show_symbols(),
             command::DEFINITION => self.look_up(Search::Definitions),
             command::REFERENCES => self.look_up(Search::References),
+            command::IMPLEMENTATION => self.look_up(Search::Implementations),
+            command::FOLD => self.toggle_block(),
+            command::BLOCK_OPENED => self.announcer.add("Bloque expandido"),
             command::BACK | command::FORWARD => self.travel(id == command::BACK),
             command::NEXT_SYMBOL | command::PREVIOUS_SYMBOL => {
                 self.next_symbol(id == command::NEXT_SYMBOL);
@@ -973,6 +983,7 @@ impl App {
                 TIMER_STATUS => {
                     self.kill_timer(TIMER_STATUS);
                     self.refresh_status();
+                    self.say_folded();
                 }
                 _ => return None,
             },
