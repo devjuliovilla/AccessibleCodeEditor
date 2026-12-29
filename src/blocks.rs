@@ -131,7 +131,7 @@ impl Blocks {
                 header
             };
             let rank = if caret == title || (header..=first).contains(&caret) {
-                (false, usize::MAX - (last - first))
+                (false, usize::MAX - (last - first.min(title)))
             } else if (owner..=last).contains(&caret) {
                 (true, last - owner)
             } else {
