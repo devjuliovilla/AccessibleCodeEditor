@@ -549,7 +549,12 @@ fn line_commands_match_the_control_and_undo_at_once() {
                     assert_eq!(host.editor.text(), expected, "{case}");
                     assert_eq!(host.editor.selection(), edit.selection, "{case}");
                     if expected != text {
-                        assert!(host.editor.undo(), "{case}");
+                        // Falló una vez sin causa conocida: se guarda el detalle.
+                        let could = host.editor.can_undo();
+                        let undone = host.editor.undo();
+                        let restored = host.editor.text() == text;
+                        let detail = format!("podía: {could}, restaurado: {restored}");
+                        assert!(undone, "{case}, {detail}");
                     }
                     assert_eq!(host.editor.text(), text, "{case}");
                 }

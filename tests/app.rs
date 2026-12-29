@@ -27,8 +27,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU, VK_O,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
+    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU,
+    VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -1465,6 +1465,24 @@ fn language_and_read_only_can_be_chosen() {
     app.wait_for("color tras recargar", || {
         (app.color_at(0) != tomAutoColor.0).then_some(())
     });
+}
+
+#[test]
+fn numeric_keypad_changes_the_font_size() {
+    let app = App::start(None);
+    let file = app.config.as_ref().unwrap().join("preferencias.json");
+    for (key, size) in [
+        (VK_ADD, 12),
+        (VK_ADD, 13),
+        (VK_SUBTRACT, 12),
+        (VK_NUMPAD0, 11),
+    ] {
+        let expected = format!("\"puntos\": {size}");
+        app.chord(app.editor(), &[VK_CONTROL], key, || {
+            fs::read_to_string(&file).is_ok_and(|json| json.contains(&expected))
+        });
+    }
+    app.wait_text("");
 }
 
 #[test]

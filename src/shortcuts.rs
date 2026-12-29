@@ -209,19 +209,19 @@ pub const ACTIONS: &[Action] = &[
         command::ZOOM_IN,
         "letraMasGrande",
         "Letra más grande",
-        &[ctrl(VK_OEM_PLUS)],
+        &[ctrl(VK_OEM_PLUS), ctrl(VK_ADD)],
     ),
     action(
         command::ZOOM_OUT,
         "letraMasPequena",
         "Letra más pequeña",
-        &[ctrl(VK_OEM_MINUS)],
+        &[ctrl(VK_OEM_MINUS), ctrl(VK_SUBTRACT)],
     ),
     action(
         command::ZOOM_RESET,
         "letraNormal",
         "Tamaño de letra original",
-        &[ctrl(VK_0)],
+        &[ctrl(VK_0), ctrl(VK_NUMPAD0)],
     ),
     action(
         command::WRAP,
@@ -321,6 +321,9 @@ const KEYS: &[(&str, &[&str], VIRTUAL_KEY)] = &[
     ("Espacio", &["space"], VK_SPACE),
     ("Supr", &["suprimir", "delete"], VK_DELETE),
     ("Retroceso", &["backspace"], VK_BACK),
+    ("Más numérico", &["mas numerico"], VK_ADD),
+    ("Menos numérico", &["menos numerico"], VK_SUBTRACT),
+    ("0 numérico", &["0 numerico"], VK_NUMPAD0),
 ];
 
 fn is_function(key: u16) -> bool {
@@ -686,6 +689,7 @@ mod tests {
         assert_eq!(s.label(command::DUPLICATE), "Alt+Mayús+Flecha abajo");
         assert_eq!(s.label(command::COLOR), "");
         assert_eq!(s.label(command::OPEN_FOLDER), "Ctrl+K Ctrl+O");
+        assert!(s.label(command::ZOOM_IN).ends_with(" o Ctrl+Más numérico"));
     }
 
     #[test]

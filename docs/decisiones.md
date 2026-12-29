@@ -189,3 +189,7 @@ Las gramáticas vienen de two-face 0.5.3, con licencia MIT o Apache 2.0. La de P
 ## Mediciones con más lenguajes
 
 Medido el 28 de diciembre de 2026. El ejecutable ocupa 4,0 MB; antes, 3,0. El arranque en caliente sigue en 76 ms de mediana. Un archivo de 10 KiB con color usa 33,9 MiB de working set y 16,8 privados.
+
+## Pendiente de aclarar
+
+El 28 de diciembre de 2026 la prueba line_commands_match_the_control_and_undo_at_once falló una vez: el control respondió que no pudo deshacer un duplicado. No se repitió en 60 ejecuciones con carga. La prueba guarda ahora más detalle por si vuelve a ocurrir.
