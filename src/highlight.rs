@@ -8,8 +8,9 @@
 use std::cell::OnceCell;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use syntect::highlighting::{
     Color, HighlightState, Highlighter, RangedHighlightIterator, Theme, ThemeSet,
@@ -21,6 +22,7 @@ use syntect::parsing::{
 use crate::document::CR;
 
 const POWERSHELL: &str = include_str!("../syntaxes/PowerShell.sublime-syntax");
+const HTTP: &str = include_str!("../syntaxes/Http.sublime-syntax");
 
 /// Lenguajes que se pueden elegir a mano y extensión que los representa.
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -34,6 +36,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("Dockerfile", "dockerfile"),
     ("Go", "go"),
     ("HTML", "html"),
+    ("HTTP", "http"),
     ("INI", "ini"),
     ("Java", "java"),
     ("JavaScript", "js"),
@@ -58,7 +61,14 @@ pub const LANGUAGES: &[(&str, &str)] = &[
 /// Extensiones sin gramática propia y la más parecida que sí la tiene.
 fn alias(extension: &str) -> &str {
     match extension {
-        "jsx" | "mjs" | "cjs" => "tsx",
+        "jsx" => "tsx",
+        // La de JavaScript gasta mucha menos memoria que la de TSX.
+        "mjs" | "cjs" => "js",
+        // Sin esto se toman por Objective-C.
+        "h" => "cpp",
+        "dockerignore" => "gitignore",
+        "editorconfig" => "ini",
+        "asax" => "html",
         "mts" | "cts" => "ts",
         "jsonc" => "json",
         "csproj" | "vbproj" | "fsproj" | "props" | "targets" | "config" | "slnx" | "resx"
@@ -91,6 +101,10 @@ fn extension_of(file_name: &str) -> String {
     extension.to_lowercase()
 }
 
+/// Tiempo sin colorear nada tras el que se libera la memoria del analizador.
+const IDLE: Duration = Duration::from_secs(30);
+/// Lenguajes con expresiones compiladas a la vez. Las de varios se suman.
+const MAX_COMPILED: usize = 2;
 const LINES_PER_BATCH: usize = 200;
 /// Una línea mayor se deja sin color para no bloquear el analizador.
 const MAX_LINE_UNITS: usize = 20_000;
@@ -160,8 +174,10 @@ struct Cache {
 
 pub struct Engine {
     syntaxes: SyntaxSet,
-    /// Solo se carga al abrir un archivo de PowerShell.
-    powershell: OnceCell<SyntaxSet>,
+    /// Gramáticas propias. Solo se cargan al abrir un archivo que las usa.
+    own: OnceCell<SyntaxSet>,
+    /// Lenguajes usados desde la última liberación.
+    compiled: Vec<String>,
     light: Theme,
     dark: Theme,
     cache: Option<Cache>,
@@ -173,7 +189,8 @@ impl Default for Engine {
         let mut theme = |name| themes.remove(name).unwrap_or_default();
         Self {
             syntaxes: two_face::syntax::extra_newlines(),
-            powershell: OnceCell::new(),
+            own: OnceCell::new(),
+            compiled: Vec::new(),
             light: theme(LIGHT_THEME),
             dark: theme(DARK_THEME),
             cache: None,
@@ -181,21 +198,49 @@ impl Default for Engine {
     }
 }
 
-/// Gramática propia: el paquete no trae una que funcione sin código en C.
-fn load_powershell() -> SyntaxSet {
+/// El paquete no trae PowerShell sin código en C, y su HTTP no admite los
+/// archivos de peticiones.
+fn load_own() -> SyntaxSet {
     let mut builder = SyntaxSetBuilder::new();
-    if let Ok(syntax) = SyntaxDefinition::load_from_str(POWERSHELL, true, None) {
-        builder.add(syntax);
+    for source in [POWERSHELL, HTTP] {
+        if let Ok(syntax) = SyntaxDefinition::load_from_str(source, true, None) {
+            builder.add(syntax);
+        }
     }
     builder.build()
 }
 
 impl Engine {
+    /// Suelta las expresiones regulares compiladas, que en TypeScript pasan de
+    /// 100 MB. Se vuelven a compilar al usarlas. Lo ya analizado sigue valiendo:
+    /// las gramáticas cargadas otra vez son idénticas.
+    pub fn release(&mut self) {
+        self.syntaxes = two_face::syntax::extra_newlines();
+        self.own = OnceCell::new();
+        self.compiled.clear();
+    }
+
+    /// Anota el lenguaje que se va a usar y suelta los anteriores si son muchos.
+    fn make_room_for(&mut self, name: String) {
+        if self.compiled.contains(&name) {
+            return;
+        }
+        if self.compiled.len() == MAX_COMPILED {
+            self.release();
+        }
+        self.compiled.push(name);
+    }
+
     fn find_syntax(&self, file_name: &str, first_line: &str) -> (&SyntaxSet, &SyntaxReference) {
         let extension = extension_of(file_name);
-        if matches!(extension.as_str(), "ps1" | "psm1" | "psd1") {
-            let set = self.powershell.get_or_init(load_powershell);
-            if let Some(syntax) = set.find_syntax_by_extension("ps1") {
+        let own = match extension.as_str() {
+            "ps1" | "psm1" | "psd1" => Some("ps1"),
+            "http" | "rest" => Some("http"),
+            _ => None,
+        };
+        if let Some(own) = own {
+            let set = self.own.get_or_init(load_own);
+            if let Some(syntax) = set.find_syntax_by_extension(own) {
                 return (set, syntax);
             }
         }
@@ -218,6 +263,8 @@ impl Engine {
         let cached = self.cache.take();
         let lines: Vec<&[u16]> = job.text.split_inclusive(|&u| u == CR).collect();
         let first_line = String::from_utf16_lossy(lines.first().copied().unwrap_or(&[]));
+        let name = self.find_syntax(&job.file_name, &first_line).1.name.clone();
+        self.make_room_for(name);
         let (syntaxes, syntax) = self.find_syntax(&job.file_name, &first_line);
         let language = language_name(&syntax.name, &job.file_name);
         let theme = if luminance(job.background) < 0.18 {
@@ -538,7 +585,24 @@ impl Worker {
 
 fn work(jobs: &Receiver<Job>, latest: &AtomicU64, batches: &Mutex<Vec<Batch>>, notify: &dyn Fn()) {
     let mut engine = Engine::default();
-    while let Ok(mut job) = jobs.recv() {
+    let mut released = true;
+    loop {
+        // Sin nada que liberar, el hilo no se despierta.
+        let next = if released {
+            jobs.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            jobs.recv_timeout(IDLE)
+        };
+        let mut job = match next {
+            Ok(job) => job,
+            Err(RecvTimeoutError::Timeout) => {
+                engine.release();
+                released = true;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        released = false;
         while let Ok(newer) = jobs.try_recv() {
             let reset = job.reset || newer.reset;
             job = newer;
@@ -662,6 +726,60 @@ mod tests {
     }
 
     #[test]
+    fn requests_are_colored() {
+        let text = "@url = https://a.b\n### Lista\nPOST {{url}}/x\nAccept: text/html\n\n{ \"id\": 7, \"n\": \"{{url}}\" }\n";
+        for name in ["a.http", "a.rest"] {
+            let batches = run(&mut Engine::default(), &job(1, text, name, Ack::default()));
+            assert_eq!(batches.last().unwrap().language, "HTTP");
+            let mut colors = vec![0; units(text).len()];
+            paint(&mut colors, &batches);
+            for part in [
+                "@url",
+                "### Lista",
+                "POST",
+                "{{url}}/",
+                "Accept",
+                "\"id\"",
+                "7",
+            ] {
+                assert_ne!(colors[text.find(part).unwrap()], 0, "{part}");
+            }
+            assert_ne!(
+                colors[text.find("POST").unwrap()],
+                colors[text.find("###").unwrap()]
+            );
+        }
+    }
+
+    #[test]
+    fn releasing_memory_keeps_what_was_analyzed() {
+        for (name, comment) in [("a.ts", "/* "), ("a.cs", "/* "), ("a.ps1", "<# ")] {
+            let base = "function f() { return \"uno\"; }\n".repeat(50);
+            let mut engine = Engine::default();
+            let mut colors = vec![0; units(&base).len()];
+            paint(
+                &mut colors,
+                &run(&mut engine, &job(1, &base, name, Ack::default())),
+            );
+            engine.release();
+            // Una edición pequeña solo analiza lo suyo, y una grande, el resto.
+            let small = base.replacen("uno", "dos", 1);
+            let batches = run(&mut engine, &job(2, &small, name, done(1)));
+            assert!(batches.last().unwrap().end < 200, "{name}");
+            paint(&mut colors, &batches);
+            assert_eq!(colors, full(&small, name), "{name}");
+            engine.release();
+            let large = format!("{comment}{small}");
+            let mut colors = vec![0; units(&large).len()];
+            paint(
+                &mut colors,
+                &run(&mut engine, &job(3, &large, name, done(2))),
+            );
+            assert_eq!(colors, full(&large, name), "{name}");
+        }
+    }
+
+    #[test]
     fn powershell_grammar() {
         let source = "<# a\rb #>\rfunction Get-Uno($x) { if ($x -eq 1) { \"v $x `\" \" } }\r\
                       $y = @\"\rtexto # no\r\"@\rGet-Item 'a' # fin";
@@ -697,6 +815,18 @@ mod tests {
             ("a.js", "JavaScript"),
             ("a.json", "JSON"),
             ("a.rs", "Rust"),
+            ("a.mjs", "JavaScript"),
+            ("a.h", "C++"),
+            ("a.xaml", "XML"),
+            (".editorconfig", "INI"),
+            (".dockerignore", "Git Ignore"),
+            ("global.asax", "HTML"),
+            ("a.sql", "SQL"),
+            ("a.py", "Python"),
+            ("a.scss", "SCSS"),
+            ("a.tsx", "TSX"),
+            ("a.jsx", "JSX"),
+            ("a.cshtml", "Razor como HTML"),
             ("A.RS", "Rust"),
             ("a.desconocida", "Texto plano"),
             ("LICENSE", "Texto plano"),

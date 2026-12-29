@@ -2407,4 +2407,7 @@ fn measure_heavy_use() {
         }
         show(&format!("repetición {round}"));
     }
+    // El color libera su memoria tras un rato sin trabajo.
+    std::thread::sleep(Duration::from_secs(33));
+    show("en reposo");
 }

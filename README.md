@@ -128,7 +128,9 @@ No se admiten letras sin Ctrl o Alt, porque impedirían escribir. Tampoco Ctrl+A
 
 El color se activa o desactiva en el menú Ver. Si Windows está en alto contraste, empieza desactivado.
 
-Está probado con C#, JavaScript, JSON y Rust. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable. TypeScript y PowerShell todavía no tienen color.
+Tienen color, entre otros, C#, TypeScript, TSX, JavaScript, JSX, HTML, CSS, SCSS, SQL, Python, JSON, XML, XAML, YAML, TOML, Markdown, PowerShell, Bash, Rust y los archivos de peticiones .http y .rest. En las páginas Razor se colorea el HTML, pero no el código C#. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable.
+
+El color consume memoria, y cuánta depende del lenguaje. SQL, JSON o XML necesitan menos de 10 MB; C# o JavaScript, entre 30 y 40; TypeScript, TSX y JSX, alrededor de 100. Tras 30 segundos sin colorear nada, el editor libera casi toda. Desactivar el color evita ese gasto.
 
 ---
 

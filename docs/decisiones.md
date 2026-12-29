@@ -288,4 +288,14 @@ Con TypeScript, 877 archivos: 135 MiB de working set y 119 privados, con un pico
 
 Al repetir el uso tres veces, los dos de TypeScript se mantienen estables. La ventana vacía sigue en 2,6 MiB privados.
 
-Pendiente: el color de TypeScript usa bastante más memoria que el de C#. No se ha buscado la causa.
+La mayor parte era del coloreado, que se corrigió después.
+
+## Memoria del color
+
+Medido el 29 de diciembre de 2026, un lenguaje por proceso y con hasta 200 000 letras de código real. El motor sin usar ocupa 1,4 MB. XML, XAML, JSON, YAML, TOML, SQL, PowerShell y HTTP suman 8 o menos. CSS, 16; Python, 23; HTML, 31; SCSS, 32; C#, 32; JavaScript, 39; Razor, 41; Markdown, 49. JSX suma 98; TSX, 114; TypeScript, 128.
+
+La causa está en la biblioteca: syntect compila cada expresión regular al usarla y la conserva con su caché. Las gramáticas de TypeScript y TSX tienen muchas más. No ofrece un ajuste para limitarlo.
+
+El editor las suelta de dos formas. Tras 30 segundos sin colorear nada, vuelve a cargar las gramáticas sin compilar: TypeScript baja de 128 a 14 MB. Y conserva como máximo dos lenguajes compilados: antes, once seguidos llegaban a 362 MB. El análisis ya hecho sigue valiendo, así que la edición siguiente solo recompila lo que necesita. Ocurre en el hilo de coloreado y no retrasa la escritura.
+
+Los archivos mjs y cjs usan ahora la gramática de JavaScript, que gasta menos de la mitad que la de TSX. Los archivos http y rest usan una gramática propia: rest se tomaba por reStructuredText y http se quedaba sin color. Los .h dejan de tomarse por Objective-C. Quedan como texto plano sln y bicep.
