@@ -1,6 +1,11 @@
 //! Pruebas del programa completo en un escritorio de Windows aparte: no
 //! muestran ventanas ni interfieren con el lector de pantalla en uso.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "las pruebas llaman a Windows en casi todas las líneas"
+)]
+
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -178,7 +183,9 @@ impl App {
         }
         .unwrap();
         let _ = unsafe { SetThreadDesktop(desktop) };
-        let exe = env!("CARGO_BIN_EXE_accessible-code-editor");
+        // ACE_EXE permite medir otra versión con las mismas pruebas.
+        let exe = std::env::var("ACE_EXE")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_accessible-code-editor").into());
         let argument: String = paths
             .iter()
             .map(|p| format!(" \"{}\"", p.display()))

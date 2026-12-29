@@ -1,6 +1,11 @@
 //! Comportamiento del control RichEdit real, en ventanas que no se muestran.
 //! No sustituye la prueba manual con NVDA.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "las pruebas llaman a Windows en casi todas las líneas"
+)]
+
 use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -123,7 +128,9 @@ fn turn() -> Turn {
 }
 
 /// Turno de una prueba, hasta que termina.
-struct Turn(#[allow(dead_code)] MutexGuard<'static, ()>);
+struct Turn(
+    #[expect(dead_code, reason = "se conserva para no soltar el turno")] MutexGuard<'static, ()>,
+);
 
 impl Drop for Turn {
     fn drop(&mut self) {

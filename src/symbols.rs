@@ -391,7 +391,7 @@ impl Source {
         let scope = scopes
             .filter_map(|s| s.scope.clone())
             .filter(|scope| scope.contains(&target.start))
-            .min_by_key(|scope| scope.len())?;
+            .min_by_key(std::iter::ExactSizeIterator::len)?;
         let mut found = self.references(&target.name);
         found.retain(|l| scope.contains(&l.start));
         Some(found)

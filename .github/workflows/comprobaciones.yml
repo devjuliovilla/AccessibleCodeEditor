@@ -1,0 +1,32 @@
+name: Comprobaciones
+
+on:
+  push:
+    branches: [main, develop, "feature/**"]
+  pull_request:
+  # Los avisos de seguridad aparecen aunque el código no cambie.
+  schedule:
+    - cron: "0 12 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  codigo:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      # rust-toolchain.toml decide la versión y los componentes.
+      - run: rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+
+  dependencias:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit

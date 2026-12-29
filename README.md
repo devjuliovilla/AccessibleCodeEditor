@@ -128,6 +128,14 @@ Está probado con C#, JavaScript, JSON y Rust. Un archivo de más de un millón 
 
 ---
 
+# Protección del trabajo
+
+Si el programa sufre un error interno, explica lo ocurrido y guarda copias de los documentos con cambios en la carpeta recuperados, dentro de AppData, Roaming, AccessibleCodeEditor. Los archivos originales no se tocan. Las copias no se borran solas. No protege de un corte de luz ni de que Windows cierre el programa a la fuerza.
+
+Antes de abrir un archivo de 20 MB o más, pregunta, porque puede tardar. No abre archivos de más de 512 MB.
+
+---
+
 # Archivos admitidos
 
 Abre UTF-8 con y sin BOM, y UTF-16 LE y BE con BOM. Al guardar conserva la codificación y los saltos de línea CRLF, LF o CR.
