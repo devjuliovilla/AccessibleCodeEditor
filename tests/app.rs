@@ -1414,6 +1414,27 @@ fn shortcuts_can_be_changed_in_a_file() {
     app.press(CANCEL as u16);
     app.wait_no_dialog();
 
+    // A un archivo de una versión anterior le añade lo que falta.
+    let old = "{ \"buscar\": \"Ctrl+D\", \"buscarReferencias\": \"Alt+F12\" }";
+    fs::write(&file, old).unwrap();
+    activate();
+    app.wait_for("referencias", || {
+        let text = app.menu_text(command::REFERENCES);
+        text.ends_with("\tAlt+F12").then_some(())
+    });
+    app.command(command::EDIT_SHORTCUTS);
+    app.wait_for("archivo completo", || {
+        let text = app.text().ok()?;
+        (text.contains("  \"Código\": {\r") && text.contains("\"irAImplementacion\": \"Ctrl+F12\""))
+            .then_some(())
+    });
+    let json = fs::read_to_string(&file).unwrap();
+    assert!(json.contains(r#""buscar": "Ctrl+D""#) && json.contains(r#""Alt+F12""#));
+    let copy = folder.join("atajos.anterior.json");
+    assert_eq!(fs::read_to_string(&copy).unwrap(), old);
+    fs::remove_file(copy).unwrap();
+    assert_eq!(app.menu_text(command::FIND), "&Buscar…\tCtrl+D");
+
     // Un error se explica una sola vez y no deja sin atajos.
     fs::write(&file, "{ esto no es JSON").unwrap();
     activate();

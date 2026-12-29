@@ -372,6 +372,109 @@ pub const ACTIONS: &[Action] = &[
     ),
 ];
 
+/// Apartados de atajos.json y sus órdenes, como se escriben.
+const GROUPS: &[(&str, &[u16])] = &[
+    (
+        "Archivo",
+        &[
+            command::NEW,
+            command::NEW_WINDOW,
+            command::OPEN,
+            command::QUICK_OPEN,
+            command::SAVE,
+            command::SAVE_AS,
+            command::CLOSE,
+            command::REOPEN,
+            command::PREFERENCES,
+            command::EXIT,
+        ],
+    ),
+    (
+        "Carpeta",
+        &[
+            command::OPEN_FOLDER,
+            command::CLOSE_FOLDER,
+            command::REFRESH_FOLDER,
+            command::TOGGLE_TREE,
+            command::FOCUS_TREE,
+        ],
+    ),
+    (
+        "Edición",
+        &[
+            command::UNDO,
+            command::REDO,
+            command::CUT,
+            command::COPY,
+            command::PASTE,
+            command::SELECT_ALL,
+            command::READ_ONLY,
+        ],
+    ),
+    (
+        "Buscar",
+        &[
+            command::FIND,
+            command::FIND_NEXT,
+            command::FIND_PREVIOUS,
+            command::REPLACE,
+            command::REPLACE_ALL,
+        ],
+    ),
+    (
+        "Líneas",
+        &[
+            command::MOVE_UP,
+            command::MOVE_DOWN,
+            command::DUPLICATE,
+            command::DELETE_LINE,
+            command::COMMENT,
+            command::INDENT,
+            command::OUTDENT,
+        ],
+    ),
+    (
+        "Código",
+        &[
+            command::DEFINITION,
+            command::IMPLEMENTATION,
+            command::REFERENCES,
+            command::SYMBOLS,
+            command::NEXT_SYMBOL,
+            command::PREVIOUS_SYMBOL,
+            command::CONTEXT,
+            command::BLOCK,
+            command::FOLD,
+        ],
+    ),
+    (
+        "Moverse",
+        &[
+            command::GO_TO_LINE,
+            command::BACK,
+            command::FORWARD,
+            command::SCROLL_UP,
+            command::SCROLL_DOWN,
+            command::NEXT_TAB,
+            command::PREVIOUS_TAB,
+            command::NEXT_REGION,
+            command::PREVIOUS_REGION,
+            command::REPORT,
+        ],
+    ),
+    (
+        "Aspecto",
+        &[
+            command::COLOR,
+            command::LANGUAGE,
+            command::WRAP,
+            command::ZOOM_IN,
+            command::ZOOM_OUT,
+            command::ZOOM_RESET,
+        ],
+    ),
+];
+
 /// Nombre que se escribe, otros que se aceptan y tecla.
 const KEYS: &[(&str, &[&str], VIRTUAL_KEY)] = &[
     ("Flecha arriba", &["arriba", "up"], VK_UP),
@@ -572,6 +675,7 @@ impl Shortcuts {
             Ok(entries) => entries,
             Err(problem) => return (result, vec![problem]),
         };
+        let entries = flatten(entries, &mut problems);
         for name in entries.keys() {
             if !ACTIONS.iter().any(|a| a.name == name) {
                 problems.push(format!("No existe la acción «{name}»."));
@@ -615,19 +719,39 @@ impl Shortcuts {
 
     /// Archivo con todas las acciones, para que se puedan editar.
     pub fn to_json(&self) -> String {
-        let lines: Vec<String> = ACTIONS
-            .iter()
-            .zip(&self.0)
-            .map(|(action, chords)| {
+        let line = |command: &u16| {
+            let found = ACTIONS.iter().zip(&self.0);
+            let mut found = found.filter(|(a, _)| a.command == *command);
+            found.next().map(|(action, chords)| {
                 let labels: Vec<Value> = chords.iter().map(|c| c.label().into()).collect();
                 let value = match <[Value; 1]>::try_from(labels) {
                     Ok([single]) => single,
                     Err(several) => Value::Array(several),
                 };
-                format!("  \"{}\": {value}", action.name)
+                format!("    \"{}\": {value}", action.name)
+            })
+        };
+        let groups: Vec<String> = GROUPS
+            .iter()
+            .map(|(name, commands)| {
+                let lines: Vec<String> = commands.iter().filter_map(line).collect();
+                format!("  \"{name}\": {{\n{}\n  }}", lines.join(",\n"))
             })
             .collect();
-        format!("{{\n{}\n}}\n", lines.join(",\n"))
+        format!("{{\n{}\n}}\n", groups.join(",\n\n"))
+    }
+
+    /// Archivo por apartados con las órdenes que faltaban, y cuántas eran. Nada
+    /// si está completo o tiene errores: entonces no se cambia.
+    pub fn complete(json: &str) -> Option<(String, usize)> {
+        let (shortcuts, problems) = Self::parse(json);
+        if !problems.is_empty() {
+            return None;
+        }
+        let entries = flatten(parse_object(json).ok()?, &mut Vec::new());
+        let missing = ACTIONS.iter().filter(|a| !entries.contains_key(a.name));
+        let missing = missing.count();
+        (missing > 0).then(|| (shortcuts.to_json(), missing))
     }
 
     /// Atajos de una orden, por ejemplo «Ctrl+W o Ctrl+F4».
@@ -704,6 +828,29 @@ fn parse_value(value: &Value) -> Result<Vec<Shortcut>, String> {
     }
 }
 
+/// Junta las órdenes de todos los apartados. También admite las que no están en
+/// ninguno, como en los archivos anteriores.
+fn flatten(
+    entries: serde_json::Map<String, Value>,
+    problems: &mut Vec<String>,
+) -> serde_json::Map<String, Value> {
+    let mut all = serde_json::Map::new();
+    for (name, value) in entries {
+        let group = match value {
+            Value::Object(group) => group,
+            value => std::iter::once((name, value)).collect(),
+        };
+        for (name, value) in group {
+            if all.contains_key(&name) {
+                problems.push(format!("{name} aparece en dos apartados."));
+            } else {
+                all.insert(name, value);
+            }
+        }
+    }
+    all
+}
+
 /// Entradas de un archivo de configuración, o la explicación de su error.
 pub(crate) fn parse_object(json: &str) -> Result<serde_json::Map<String, Value>, String> {
     match serde_json::from_str(json) {
@@ -745,6 +892,36 @@ mod tests {
         for (i, c) in all.iter().enumerate() {
             assert!(!all[..i].iter().any(|o| o.clashes(*c)), "{}", c.label());
         }
+    }
+
+    #[test]
+    fn every_action_is_in_one_group() {
+        let mut grouped = GROUPS.iter().flat_map(|g| g.1).collect::<Vec<_>>();
+        let mut commands: Vec<&u16> = ACTIONS.iter().map(|a| &a.command).collect();
+        grouped.sort();
+        commands.sort();
+        assert_eq!(grouped, commands);
+    }
+
+    #[test]
+    fn an_older_file_is_completed_and_grouped() {
+        let old = r#"{ "buscarReferencias": "Alt+F12", "estado": "Ctrl+M Ctrl+M", "abrir": [] }"#;
+        let (json, missing) = Shortcuts::complete(old).unwrap();
+        assert_eq!(missing, ACTIONS.len() - 3);
+        let (before, _) = Shortcuts::parse(old);
+        let (after, problems) = Shortcuts::parse(&json);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(before.0, after.0);
+        assert!(json.contains("  \"Código\": {\n    \"irADefinicion\": \"F12\","));
+        assert!(json.contains("\"contraerBloque\": []"));
+        // Completo o con errores, no se toca.
+        assert!(Shortcuts::complete(&json).is_none());
+        assert!(Shortcuts::complete("{ mal").is_none());
+        assert!(Shortcuts::complete(r#"{ "volar": "F5" }"#).is_none());
+        let twice = r#"{ "Uno": { "buscar": "F7" }, "Dos": { "buscar": "F8" } }"#;
+        let (s, problems) = Shortcuts::parse(twice);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(["F7", "F8"].contains(&s.label(command::FIND).as_str()));
     }
 
     #[test]

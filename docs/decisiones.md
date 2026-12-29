@@ -126,7 +126,7 @@ Medido el 28 de diciembre de 2026 con el mismo método que la POC. El ejecutable
 
 ## Atajos configurables
 
-Los valores por defecto están en el programa y atajos.json solo guarda lo que la persona cambia. Un atajo elegido en el archivo se retira de la acción que lo tenía por defecto.
+Los valores por defecto están en el programa y atajos.json solo guarda lo que la persona cambia. Un atajo elegido en el archivo se retira de la acción que lo tenía por defecto. Desde el 29 de diciembre de 2026 las órdenes van en apartados con nombre, y Personalizar atajos completa los archivos anteriores. Los que no tienen apartados siguen valiendo.
 
 El archivo se vuelve a leer al guardar en el editor y al regresar a cualquier ventana. Nunca se sobrescribe si ya existe.
 

@@ -116,7 +116,7 @@ Alt o F10 abren los menús.
 
 ## Cambiar los atajos
 
-En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
+En el menú Archivo, Personalizar atajos abre el archivo atajos.json. La primera vez lo crea con todos los atajos actuales, agrupados por apartados: Archivo, Carpeta, Edición, Buscar, Líneas, Código, Moverse y Aspecto. Si el archivo es de una versión anterior, le añade las órdenes que falten, conserva tus cambios y deja una copia en atajos.anterior.json. Está en la carpeta AccessibleCodeEditor dentro de AppData, Roaming.
 
 Cambia el texto de la derecha, por ejemplo "buscar": "Ctrl+D". Para poner varios atajos, escríbelos entre corchetes y separados por comas. Para quitar uno, deja las comillas vacías. Un atajo de dos pasos se escribe seguido, como "Ctrl+K Ctrl+O". Los cambios se aplican al guardar.
 
