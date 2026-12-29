@@ -305,3 +305,9 @@ La causa está en la biblioteca: syntect compila cada expresión regular al usar
 El editor las suelta de dos formas. Tras 30 segundos sin colorear nada, vuelve a cargar las gramáticas sin compilar: TypeScript baja de 128 a 14 MB. Y conserva como máximo dos lenguajes compilados: antes, once seguidos llegaban a 362 MB. El análisis ya hecho sigue valiendo, así que la edición siguiente solo recompila lo que necesita. Ocurre en el hilo de coloreado y no retrasa la escritura.
 
 Los archivos mjs y cjs usan ahora la gramática de JavaScript, que gasta menos de la mitad que la de TSX. Los archivos http y rest usan una gramática propia: rest se tomaba por reStructuredText y http se quedaba sin color. Los .h dejan de tomarse por Objective-C. Quedan como texto plano sln y bicep.
+
+## Versión pública
+
+El programa incluye las bibliotecas de Visual C++, para que funcione en un equipo sin ellas. Aumenta unos 170 KB.
+
+El guion scripts/empaquetar.ps1 quita del ejecutable las rutas del equipo donde se compila, que incluyen el nombre de usuario, y se detiene si queda alguna. También reúne las licencias de todo lo que va dentro.

@@ -2,9 +2,21 @@
 
 Editor de código nativo para Windows 11, escrito en Rust. Es ligero, funciona sin conexión y sin cuenta, y está pensado para usarse con el lector de pantalla NVDA.
 
-Estado: la prueba de concepto está terminada y aprobada tras probarla a mano con NVDA y Narrador. El MVP está en desarrollo. Falta la revisión con Accessibility Insights, así que todavía no se declara accesibilidad completa.
+Estado: versión beta. Se prueba a mano con NVDA en cada paso. Falta revisarla con líneas braille y con la ampliación de pantalla, así que todavía no se declara accesibilidad completa.
 
 Las decisiones técnicas y las mediciones están en docs/decisiones.md.
+
+---
+
+# Descargar
+
+Las versiones publicadas están en:
+
+https://github.com/devjuliovilla/AccessibleCodeEditor/releases
+
+Es un archivo .zip para Windows 11 de 64 bits. No se instala: descomprímelo y abre accessible-code-editor.exe. No necesita ningún otro componente.
+
+El programa no está firmado, así que Windows puede avisar la primera vez. Para abrirlo, elige Más información y después Ejecutar de todas formas. Junto al .zip hay un archivo .sha256 para comprobar la descarga.
 
 ---
 
@@ -183,6 +195,10 @@ cargo clippy --all-targets -- -D warnings
 Medir arranque, memoria y respuesta del teclado:
 
 cargo test --release --test app -- --ignored --nocapture --test-threads=1
+
+Preparar el .zip para publicar, en target/publicar:
+
+powershell -ExecutionPolicy Bypass -File scripts/empaquetar.ps1
 
 Las pruebas del programa completo usan un escritorio de Windows aparte. No muestran ventanas ni interrumpen al lector de pantalla, aunque algunos sonidos de Windows sí pueden oírse.
 

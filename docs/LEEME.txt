@@ -1,0 +1,25 @@
+﻿AccessibleCodeEditor, versión beta
+
+Editor de código para Windows 11 de 64 bits, pensado para usarse con el lector de pantalla NVDA. Funciona sin conexión y sin cuenta.
+
+CÓMO USARLO
+
+No se instala. Descomprime la carpeta donde quieras y abre accessible-code-editor.exe.
+
+La primera vez, Windows puede avisar de que no reconoce el programa, porque no está firmado. Para abrirlo, elige Más información y después Ejecutar de todas formas.
+
+En el menú Ayuda está la lista de atajos de teclado.
+
+QUÉ GUARDA EN EL EQUIPO
+
+Las preferencias, los atajos y las pestañas abiertas se guardan en la carpeta AccessibleCodeEditor, dentro de AppData, Roaming. Para quitar el programa, borra esa carpeta y la del programa.
+
+ES UNA BETA
+
+Conviene tener copia de los archivos importantes. Está probado a mano con NVDA en un solo equipo. Falta revisarlo con líneas braille y con la ampliación de pantalla.
+
+Los fallos se pueden contar en:
+
+https://github.com/devjuliovilla/AccessibleCodeEditor/issues
+
+El programa incluye bibliotecas de otras personas. Sus licencias están en los archivos LICENCIAS-DE-TERCEROS.txt y LICENCIAS-DE-RUST.html.
