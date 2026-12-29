@@ -25,6 +25,7 @@ use windows::Win32::System::Threading::{
     PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU,
@@ -1483,6 +1484,63 @@ fn numeric_keypad_changes_the_font_size() {
         });
     }
     app.wait_text("");
+}
+
+#[test]
+fn a_folder_remembers_its_open_files() {
+    let folder = TempFolder::new("recordar", &["p\\a.txt", "p\\b.txt", "p\\c.txt"]);
+    let (project, config) = (folder.0.join("p"), folder.0.join("config"));
+    fs::write(project.join("b.txt"), "línea\n".repeat(300)).unwrap();
+    let launch = |paths: &[&Path]| {
+        let app = App::launch_with(paths, &config);
+        app.wait_window();
+        app
+    };
+    let title = |file: &str| format!("{file} - p");
+    let close = |app: App| {
+        app.close();
+        assert!(app.has_exited(WAIT));
+    };
+
+    let app = launch(&[&project, &project.join("a.txt"), &project.join("b.txt")]);
+    app.wait_title(&title("b.txt"));
+    // Línea 201, columna 3.
+    app.select(200 * 6 + 2, 200 * 6 + 2);
+    app.command(command::NEW);
+    app.command(command::PREVIOUS_TAB);
+    app.wait_title(&title("b.txt"));
+    close(app);
+
+    // Vuelven los archivos, el activo y el cursor, que además está a la vista.
+    let app = launch(&[&project]);
+    app.wait_title(&title("b.txt"));
+    assert_eq!(app.tab_names().len(), 2, "{:?}", app.tab_names());
+    assert_eq!(app.selected(), (1202, 1202));
+    app.wait_focus(app.editor());
+    app.wait_for("vista en el cursor", || {
+        let first = unsafe { SendMessageW(app.editor(), EM_GETFIRSTVISIBLELINE, None, None) }.0;
+        (100..=200).contains(&first).then_some(())
+    });
+    close(app);
+
+    // Sin carpeta no se recupera nada, y tampoco cambia lo recordado.
+    let app = launch(&[]);
+    app.wait_title("Sin título");
+    close(app);
+
+    // Un archivo borrado se omite sin diálogos.
+    fs::remove_file(project.join("b.txt")).unwrap();
+    let app = launch(&[&project]);
+    app.wait_title(&title("a.txt"));
+    assert_eq!(app.tab_names().len(), 1);
+    assert!(app.find("#32770").is_none());
+    close(app);
+
+    // Se puede desactivar.
+    let preferences = config.join("preferencias.json");
+    fs::write(&preferences, r#"{ "recordarArchivos": false }"#).unwrap();
+    let app = launch(&[&project]);
+    app.wait_title(&title("Sin título"));
 }
 
 #[test]

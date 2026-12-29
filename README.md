@@ -76,6 +76,8 @@ Ctrl+Mayús+E va al árbol, Ctrl+B lo muestra o lo oculta y F5 lo actualiza.
 
 F6 pasa por el texto, el árbol y las pestañas.
 
+Al volver a abrir una carpeta se recuperan sus archivos abiertos y la línea en la que estabas. Se puede desactivar en las preferencias.
+
 ## Preferencias
 
 Ctrl+coma abre las preferencias: letra, tamaño, ancho del tabulador, tema, color, lado del árbol, carpetas ignoradas, ajuste de línea y sangría con espacios. También se pueden cambiar en el archivo preferencias.json, con el botón Editar el JSON.

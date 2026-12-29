@@ -30,7 +30,7 @@ use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::announce::Announcer;
 use crate::dialogs::{self, CANCEL};
-use crate::document::{self, DecodeError, Fingerprint, Format};
+use crate::document::{self, DecodeError, Decoded, Fingerprint, Format};
 use crate::editor::{self, Editor, Selection, client_size};
 use crate::files::{self, Found};
 use crate::form::{self, Event, Field, Form};
@@ -41,6 +41,7 @@ use crate::preferences::{
     TREE_SIDES, Theme,
 };
 use crate::search::{self, GoToError, Query, Step};
+use crate::session::{self, OpenFile, Session};
 use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
 use crate::tabs::Tabs;
@@ -140,6 +141,7 @@ pub mod field {
     pub const IGNORED: u16 = 128;
     pub const SAVE: u16 = 129;
     pub const EDIT_FILE: u16 = 130;
+    pub const REMEMBER: u16 = 131;
 }
 
 const EDITOR_ID: u16 = 1;
@@ -208,6 +210,8 @@ struct Doc {
     chosen_language: RefCell<Option<String>>,
     /// La persona pidió no poder modificarlo.
     locked: Cell<bool>,
+    /// Falta llevar la vista al cursor recuperado: oculto no se desplaza.
+    scroll_to_caret: Cell<bool>,
 }
 
 impl Doc {
@@ -243,6 +247,7 @@ impl Doc {
             painted: Cell::new(false),
             chosen_language: RefCell::default(),
             locked: Cell::new(false),
+            scroll_to_caret: Cell::new(false),
         }))
     }
 
@@ -346,6 +351,10 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         app.activate(app.index_of(&app.doc()));
         let _ = ShowWindow(app.hwnd, SW_SHOWDEFAULT);
         let _ = SetFocus(Some(app.doc().editor.hwnd()));
+        // Con el tamaño definitivo ya se puede mostrar el cursor recuperado.
+        if app.doc().scroll_to_caret.take() {
+            app.doc().editor.show(app.doc().editor.selection());
+        }
 
         // Con la ventana ya visible: si el archivo tiene errores, se avisa.
         let _ = PostMessageW(Some(app.hwnd), WM_CHECK_CONFIG, WPARAM(0), LPARAM(0));
@@ -867,6 +876,9 @@ impl App {
             if !Rc::ptr_eq(&old, &new) {
                 let _ = ShowWindow(old.editor.hwnd(), SW_HIDE);
             }
+            if IsWindowVisible(self.hwnd).as_bool() && new.scroll_to_caret.take() {
+                new.editor.show(new.editor.selection());
+            }
         }
         self.refresh_title();
         self.refresh_status();
@@ -945,35 +957,13 @@ impl App {
 
     /// Lee un archivo en un documento nuevo, sin tocar los que hay abiertos.
     fn read(&self, path: &Path) -> Option<Rc<Doc>> {
-        let bytes = match std::fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.error("No se pudo abrir el archivo.", &describe(path, &e));
-                return None;
+        match read_file(path) {
+            Ok((decoded, info)) => self.new_doc(&decoded.text, decoded.format, Some(info)),
+            Err((message, detail)) => {
+                self.error(message, &detail);
+                None
             }
-        };
-        let decoded = match document::decode(&bytes) {
-            Ok(decoded) => decoded,
-            Err(reason) => {
-                let detail = match reason {
-                    DecodeError::Binary => "Parece un archivo binario.",
-                    DecodeError::UnknownEncoding => {
-                        "No es UTF-8 ni UTF-16 con BOM válido. Por ahora no se admiten otras codificaciones."
-                    }
-                };
-                self.error(
-                    "No se abrió el archivo para no dañarlo.",
-                    &format!("{}\n{detail}", path.display()),
-                );
-                return None;
-            }
-        };
-        let info = FileInfo {
-            path: path.to_path_buf(),
-            stamp: Stamp::of(&bytes),
-            read_only: storage::is_read_only(path),
-        };
-        self.new_doc(&decoded.text, decoded.format, Some(info))
+        }
     }
 
     /// Abre un archivo en su pestaña, o pasa a ella si ya estaba abierto.
@@ -1657,13 +1647,103 @@ impl App {
     }
 
     fn show_folder(&self, folder: &Path) -> bool {
+        // Antes de que el árbol cambie de carpeta.
+        self.save_session();
         if let Err(e) = self.tree.open(folder) {
             self.error("No se pudo abrir la carpeta.", &describe(folder, &e));
             return false;
         }
         self.tree_visible.set(true);
         self.refresh_tree_window();
+        self.restore_session(folder);
         true
+    }
+
+    /// Recuerda los archivos abiertos de la carpeta actual. Si no se puede
+    /// escribir no se avisa: no se pierde trabajo.
+    fn save_session(&self) {
+        let Some(folder) = self.tree.root() else {
+            return;
+        };
+        if !self.preferences.borrow().remember {
+            return;
+        }
+        let mut session = Session::default();
+        for doc in self.docs.borrow().iter() {
+            let Some(path) = doc.file.borrow().as_ref().map(|f| f.path.clone()) else {
+                continue;
+            };
+            if Rc::ptr_eq(doc, &self.doc()) {
+                session.active = session.files.len();
+            }
+            let caret = doc.editor.selection().start;
+            session.files.push(OpenFile {
+                path,
+                line: doc.editor.line_of(caret),
+                column: caret - doc.editor.line_start(caret).min(caret),
+            });
+        }
+        let Some(path) = session::path() else {
+            return;
+        };
+        let old = read_config(Some(path.clone())).map(|c| config_text(&c));
+        let json = session::update(old.as_deref().unwrap_or(""), &folder, &session);
+        if old.is_none() && session.files.is_empty() || old.as_deref() == Some(&json) {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = storage::save(&path, json.as_bytes());
+    }
+
+    /// Recupera los archivos que la carpeta tenía abiertos, si aún no hay
+    /// ninguno. Los que faltan se omiten y se avisa sin interrumpir.
+    fn restore_session(&self, folder: &Path) {
+        let blank = self.doc();
+        let empty = self.docs.borrow().len() == 1
+            && blank.file.borrow().is_none()
+            && !blank.modified.get()
+            && blank.editor.is_empty();
+        if !empty || !self.preferences.borrow().remember {
+            return;
+        }
+        let Some(content) = read_config(session::path()) else {
+            return;
+        };
+        let session = session::find(&config_text(&content), folder);
+        let mut active = None;
+        let mut missing = Vec::new();
+        for (index, file) in session.files.iter().enumerate() {
+            let doc = read_file(&file.path)
+                .ok()
+                .and_then(|(d, info)| self.new_doc(&d.text, d.format, Some(info)));
+            let Some(doc) = doc else {
+                let name = file.path.file_name().unwrap_or(file.path.as_os_str());
+                missing.push(name.to_string_lossy().into_owned());
+                continue;
+            };
+            let caret = position_of(&doc.editor.text(), file.line, file.column);
+            doc.editor.select(Selection {
+                start: caret,
+                end: caret,
+            });
+            doc.scroll_to_caret.set(true);
+            if active.is_none() || index <= session.active {
+                active = Some(doc.clone());
+            }
+            if Rc::ptr_eq(&self.doc(), &blank) {
+                self.replace(&blank, doc);
+            } else {
+                self.add(doc);
+            }
+        }
+        if let Some(doc) = active {
+            self.activate(self.index_of(&doc));
+        }
+        if !missing.is_empty() {
+            self.announce_later(&format!("No se pudo recuperar {}", missing.join(", ")));
+        }
     }
 
     fn open_folder(&self) {
@@ -1698,6 +1778,7 @@ impl App {
         }
         match id {
             command::CLOSE_FOLDER => {
+                self.save_session();
                 self.tree.clear();
                 self.refresh_tree_window();
                 self.announce("Carpeta cerrada");
@@ -2021,6 +2102,7 @@ impl App {
                 theme: THEMES[form.choice(field::THEME)].0,
                 color: COLORS[form.choice(field::COLOR)].0,
                 tree_on_right: TREE_SIDES[form.choice(field::TREE_SIDE)].0,
+                remember: form.is_checked(field::REMEMBER),
                 ignored: names.map(str::to_owned).collect(),
             });
             true
@@ -2046,6 +2128,11 @@ impl App {
                     "Sangrar con espacios los archivos que aún no tienen &sangría",
                     field::SPACES,
                     now.spaces,
+                ),
+                Field::Check(
+                    "Recordar los archi&vos abiertos de cada carpeta",
+                    field::REMEMBER,
+                    now.remember,
                 ),
             ],
             &[
@@ -2682,6 +2769,7 @@ impl App {
             }
             WM_CLOSE => {
                 if !self.busy.get() && self.resolve_all() {
+                    self.save_session();
                     // SAFETY: ventana propia.
                     let _ = unsafe { DestroyWindow(self.hwnd) };
                 }
@@ -2692,6 +2780,11 @@ impl App {
                     !self.docs.borrow().iter().any(|d| d.modified.get()),
                 )));
             }
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    self.save_session();
+                }
+            }
             WM_DESTROY => {
                 // SAFETY: termina el bucle de mensajes de este hilo.
                 unsafe { PostQuitMessage(0) };
@@ -2700,6 +2793,47 @@ impl App {
         }
         Some(LRESULT(0))
     }
+}
+
+/// Texto e identidad de un archivo, o qué decir si no se puede abrir.
+fn read_file(path: &Path) -> std::result::Result<(Decoded, FileInfo), (&'static str, String)> {
+    let bytes =
+        std::fs::read(path).map_err(|e| ("No se pudo abrir el archivo.", describe(path, &e)))?;
+    let decoded = document::decode(&bytes).map_err(|reason| {
+        let detail = match reason {
+            DecodeError::Binary => "Parece un archivo binario.",
+            DecodeError::UnknownEncoding => {
+                "No es UTF-8 ni UTF-16 con BOM válido. Por ahora no se admiten otras codificaciones."
+            }
+        };
+        (
+            "No se abrió el archivo para no dañarlo.",
+            format!("{}\n{detail}", path.display()),
+        )
+    })?;
+    let info = FileInfo {
+        path: path.to_path_buf(),
+        stamp: Stamp::of(&bytes),
+        read_only: storage::is_read_only(path),
+    };
+    Ok((decoded, info))
+}
+
+/// Posición de una línea y columna, o la más cercana si el texto ha cambiado.
+fn position_of(text: &[u16], line: usize, column: usize) -> usize {
+    let mut start = 0;
+    for (index, content) in text.split(|&u| u == document::CR).enumerate() {
+        if index == line {
+            let position = start + column.min(content.len());
+            // Nunca dentro de un par sustituto.
+            let inside = text
+                .get(position)
+                .is_some_and(|u| (0xDC00..=0xDFFF).contains(u));
+            return position - usize::from(inside);
+        }
+        start += content.len() + 1;
+    }
+    text.len()
 }
 
 fn read_config(path: Option<PathBuf>) -> Option<Vec<u8>> {

@@ -1,6 +1,7 @@
 //! Comportamiento del control RichEdit real, en ventanas que no se muestran.
 //! No sustituye la prueba manual con NVDA.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -19,6 +20,10 @@ use windows::core::w;
 /// solo crea uno, así que las pruebas también van de una en una.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+thread_local! {
+    static HAS_TURN: Cell<bool> = const { Cell::new(false) };
+}
+
 struct Host {
     window: HWND,
     editor: Editor,
@@ -26,6 +31,7 @@ struct Host {
 
 impl Host {
     fn new() -> Self {
+        assert!(HAS_TURN.get(), "falta tomar el turno con turn()");
         let window = unsafe {
             CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -110,8 +116,19 @@ impl Host {
     }
 }
 
-fn turn() -> MutexGuard<'static, ()> {
-    ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+fn turn() -> Turn {
+    let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+    HAS_TURN.set(true);
+    Turn(guard)
+}
+
+/// Turno de una prueba, hasta que termina.
+struct Turn(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        HAS_TURN.set(false);
+    }
 }
 
 impl Drop for Host {
@@ -517,6 +534,7 @@ fn measure_painting() {
 
 #[test]
 fn line_commands_match_the_control_and_undo_at_once() {
+    let _turn = turn();
     use accessible_code_editor::lines::{self, Edit};
     type Command = fn(&[u16], Selection) -> Option<Edit>;
     let commands: [(&str, Command); 7] = [
@@ -549,12 +567,7 @@ fn line_commands_match_the_control_and_undo_at_once() {
                     assert_eq!(host.editor.text(), expected, "{case}");
                     assert_eq!(host.editor.selection(), edit.selection, "{case}");
                     if expected != text {
-                        // Falló una vez sin causa conocida: se guarda el detalle.
-                        let could = host.editor.can_undo();
-                        let undone = host.editor.undo();
-                        let restored = host.editor.text() == text;
-                        let detail = format!("podía: {could}, restaurado: {restored}");
-                        assert!(undone, "{case}, {detail}");
+                        assert!(host.editor.undo(), "{case}");
                     }
                     assert_eq!(host.editor.text(), text, "{case}");
                 }
@@ -565,6 +578,7 @@ fn line_commands_match_the_control_and_undo_at_once() {
 
 #[test]
 fn replacing_everything_is_one_undo_step() {
+    let _turn = turn();
     use accessible_code_editor::lines::Edit;
     use accessible_code_editor::search::{Query, find_all, replace_all};
     let source = "uno dos\runo 😀 uno\rfin";
@@ -591,6 +605,7 @@ fn replacing_everything_is_one_undo_step() {
 
 #[test]
 fn scrolling_keeps_the_caret_and_the_text() {
+    let _turn = turn();
     let source = "línea\r".repeat(200);
     let host = Host::with(&source);
     let caret = Selection { start: 3, end: 3 };

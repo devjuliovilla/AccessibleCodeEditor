@@ -57,6 +57,8 @@ pub struct Preferences {
     pub theme: Theme,
     pub color: Color,
     pub tree_on_right: bool,
+    /// Recupera los archivos abiertos de cada carpeta.
+    pub remember: bool,
     /// Carpetas que no se recorren al abrir por nombre.
     pub ignored: Vec<String>,
 }
@@ -73,6 +75,7 @@ impl Default for Preferences {
             theme: Theme::System,
             color: Color::Automatic,
             tree_on_right: true,
+            remember: true,
             ignored: ignored.map(str::to_owned).to_vec(),
         }
     }
@@ -115,6 +118,7 @@ impl Preferences {
             "tema" => self.theme = option(THEMES, value)?,
             "color" => self.color = option(COLORS, value)?,
             "arbol" => self.tree_on_right = option(TREE_SIDES, value)?,
+            "recordarArchivos" => self.remember = boolean(value)?,
             "carpetasIgnoradas" => {
                 let list = value.as_array().and_then(|list| {
                     let names = list.iter().map(|v| v.as_str().map(str::to_owned));
@@ -143,6 +147,7 @@ impl Preferences {
             ("tema", json!(name_of(THEMES, &self.theme))),
             ("color", json!(name_of(COLORS, &self.color))),
             ("arbol", json!(name_of(TREE_SIDES, &self.tree_on_right))),
+            ("recordarArchivos", json!(self.remember)),
             ("carpetasIgnoradas", json!(self.ignored)),
         ] {
             entries.insert(name.into(), value);
@@ -194,6 +199,7 @@ mod tests {
             theme: Theme::Dark,
             color: Color::Always,
             tree_on_right: false,
+            remember: false,
             ignored: vec!["ñ".into()],
         };
         for original in [Preferences::default(), changed] {
