@@ -86,6 +86,18 @@ Ctrl+más y Ctrl+menos cambian el tamaño de la letra, y Ctrl+0 vuelve al origin
 
 Ctrl+K y después Ctrl+M eligen el lenguaje del documento. En el menú Editar está Solo lectura, para leer un archivo sin riesgo de cambiarlo.
 
+## Navegación de código
+
+Funciona en C#, TypeScript, JavaScript, TSX y JSX.
+
+F12 va a la definición del nombre en el que está el cursor, aunque esté en otro archivo de la carpeta. Mayús+F12 busca sus referencias. Alt+Flecha izquierda vuelve a donde estabas y Alt+Flecha derecha avanza.
+
+Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+Av Pág y Alt+Re Pág van al método o clase siguiente y anterior.
+
+Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
+
+Se busca por nombre, sin conocer los tipos. Si hay varias definiciones posibles se muestra una lista. No encuentra lo que está en bibliotecas, como .NET o node_modules.
+
 ## Atajos de navegación
 
 Inicio va a la primera letra escrita de la línea. Si ya estás ahí, va al principio de la línea.
@@ -113,6 +125,14 @@ No se admiten letras sin Ctrl o Alt, porque impedirían escribir. Tampoco Ctrl+A
 El color se activa o desactiva en el menú Ver. Si Windows está en alto contraste, empieza desactivado.
 
 Está probado con C#, JavaScript, JSON y Rust. Un archivo de más de un millón de caracteres, o una línea de más de 20 000, se queda sin color y sigue siendo editable. TypeScript y PowerShell todavía no tienen color.
+
+---
+
+# Protección del trabajo
+
+Si el programa sufre un error interno, explica lo ocurrido y guarda copias de los documentos con cambios en la carpeta recuperados, dentro de AppData, Roaming, AccessibleCodeEditor. Los archivos originales no se tocan. Las copias no se borran solas. No protege de un corte de luz ni de que Windows cierre el programa a la fuerza.
+
+Antes de abrir un archivo de 20 MB o más, pregunta, porque puede tardar. No abre archivos de más de 512 MB.
 
 ---
 

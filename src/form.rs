@@ -216,6 +216,10 @@ impl Form {
     }
 
     /// Posición elegida en una lista.
+    pub fn choose(&self, id: u16, index: usize) {
+        self.send(id, LB_SETCURSEL, index, 0);
+    }
+
     pub fn chosen(&self, id: u16) -> Option<usize> {
         usize::try_from(self.send(id, LB_GETCURSEL, 0, 0)).ok()
     }

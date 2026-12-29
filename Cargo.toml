@@ -9,9 +9,23 @@ publish = false
 [lib]
 name = "accessible_code_editor"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+redundant_closure_for_method_calls = "warn"
+semicolon_if_nothing_returned = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "warn"
+
 [dependencies]
 serde_json = "=1.0.157"
 syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "default-themes", "regex-fancy", "yaml-load"] }
+tree-sitter = "=0.27.3"
+tree-sitter-c-sharp = "=0.25.1"
+tree-sitter-typescript = "=0.23.2"
 two-face = { version = "=0.5.3", default-features = false, features = ["syntect-fancy"] }
 
 # La macro `implement` necesita este crate por su nombre.

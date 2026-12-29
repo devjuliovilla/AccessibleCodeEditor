@@ -4,11 +4,12 @@
 //! entonces se sustituye el original con `ReplaceFileW`, que conserva permisos,
 //! atributos y fecha de creación. Ante cualquier fallo el original permanece.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::hash::Hasher;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACE_FILE_FLAGS, ReplaceFileW,
@@ -76,6 +77,31 @@ pub fn save(path: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Ejecuta `change` mientras ningún otro proceso usa el mismo archivo de
+/// bloqueo. Windows lo libera aunque el proceso termine de golpe.
+pub fn with_lock<T>(
+    lock: &Path,
+    wait: Duration,
+    change: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock)?;
+    let start = Instant::now();
+    while let Err(e) = file.try_lock() {
+        match e {
+            TryLockError::Error(e) => return Err(e),
+            TryLockError::WouldBlock if start.elapsed() >= wait => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            TryLockError::WouldBlock => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    change()
 }
 
 fn sibling(path: &Path, extension: &str) -> io::Result<PathBuf> {
@@ -279,5 +305,37 @@ mod tests {
         assert_eq!(disk_state(&file, stamp).unwrap(), DiskState::Changed);
         fs::remove_file(&file).unwrap();
         assert_eq!(disk_state(&file, stamp).unwrap(), DiskState::Missing);
+    }
+
+    #[test]
+    fn the_lock_keeps_every_change() {
+        let folder = std::env::temp_dir().join(format!("ace-turno-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (lock, data) = (folder.join("x.lock"), folder.join("x.txt"));
+        fs::write(&data, "0").unwrap();
+        let add = || {
+            for _ in 0..10 {
+                with_lock(&lock, Duration::from_secs(10), || {
+                    let count: u32 = fs::read_to_string(&data)?.parse().unwrap();
+                    save(&data, (count + 1).to_string().as_bytes())
+                })
+                .unwrap();
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(add);
+            }
+        });
+        assert_eq!(fs::read_to_string(&data).unwrap(), "40");
+
+        // Si otro no lo suelta, se renuncia sin ejecutar el cambio.
+        let result = with_lock(&lock, Duration::ZERO, || {
+            with_lock(&lock, Duration::from_millis(30), || -> io::Result<()> {
+                unreachable!("el archivo está bloqueado")
+            })
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        fs::remove_dir_all(&folder).unwrap();
     }
 }

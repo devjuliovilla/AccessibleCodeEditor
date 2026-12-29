@@ -407,13 +407,15 @@ impl Editor {
     /// Cambia solo colores mediante rangos independientes: no mueve la
     /// selección ni el desplazamiento y no entra en el historial de deshacer.
     pub fn paint(&self) -> Result<Painter<'_>> {
-        self.send(EM_SETEVENTMASK, 0, 0);
         // SAFETY: objetos COM del hilo de interfaz.
         unsafe {
+            // Lo que puede fallar va antes de callar los avisos: `Painter` es
+            // quien los reactiva.
             let painter = Painter {
                 editor: self,
                 range: self.document.Range(0, 0)?,
             };
+            self.send(EM_SETEVENTMASK, 0, 0);
             let _ = self.document.Undo(tomSuspend.0);
             let _ = self.document.Freeze();
             Ok(painter)
@@ -541,6 +543,7 @@ fn paste_plain(hwnd: HWND) {
         text
     };
     if let Some(text) = text {
+        // SAFETY: consulta sin efectos sobre una ventana propia.
         let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
         if style & ES_READONLY == 0 {
             insert_plain(hwnd, &text);

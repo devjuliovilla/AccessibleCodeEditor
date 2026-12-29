@@ -9,7 +9,7 @@ use std::cell::OnceCell;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use syntect::highlighting::{
     Color, HighlightState, Highlighter, RangedHighlightIterator, Theme, ThemeSet,
@@ -415,7 +415,10 @@ fn to_utf8_line(units: &[u16], buffer: &mut String) {
     buffer.push('\n');
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evita copiar el estado en cada línea"
+)]
 fn highlight_line(
     state: &mut State,
     line: &str,
@@ -529,7 +532,7 @@ impl Worker {
     }
 
     pub fn take_batches(&self) -> Vec<Batch> {
-        std::mem::take(&mut *self.batches.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *self.batches.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 
@@ -547,7 +550,7 @@ fn work(jobs: &Receiver<Job>, latest: &AtomicU64, batches: &Mutex<Vec<Batch>>, n
             |batch| {
                 batches
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(PoisonError::into_inner)
                     .push(batch);
                 notify();
             },

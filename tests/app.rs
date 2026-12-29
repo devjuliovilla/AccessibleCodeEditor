@@ -1,6 +1,11 @@
 //! Pruebas del programa completo en un escritorio de Windows aparte: no
 //! muestran ventanas ni interfieren con el lector de pantalla en uso.
 
+#![expect(
+    clippy::undocumented_unsafe_blocks,
+    reason = "las pruebas llaman a Windows en casi todas las líneas"
+)]
+
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,8 +34,8 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU,
-    VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_F12, VK_K,
+    VK_MENU, VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -178,7 +183,9 @@ impl App {
         }
         .unwrap();
         let _ = unsafe { SetThreadDesktop(desktop) };
-        let exe = env!("CARGO_BIN_EXE_accessible-code-editor");
+        // ACE_EXE permite medir otra versión con las mismas pruebas.
+        let exe = std::env::var("ACE_EXE")
+            .unwrap_or_else(|_| env!("CARGO_BIN_EXE_accessible-code-editor").into());
         let argument: String = paths
             .iter()
             .map(|p| format!(" \"{}\"", p.display()))
@@ -492,6 +499,12 @@ impl App {
             let (own, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(target, None));
             AttachThreadInput(own, other, true).unwrap();
             SetKeyboardState(&state).unwrap();
+            // Como un teclado: antes llega la tecla Ctrl o Mayús. Sin ella,
+            // Windows Server no aplica el estado a la primera combinación.
+            for modifier in modifiers.iter().filter(|m| **m != VK_MENU) {
+                let modifier = WPARAM(modifier.0.into());
+                PostMessageW(Some(target), WM_KEYDOWN, modifier, LPARAM(1)).unwrap();
+            }
             PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
             self.wait_for("efecto del atajo", || done().then_some(()));
             SetKeyboardState(&[0; 256]).unwrap();
@@ -800,7 +813,10 @@ fn a_screen_reader_can_read_and_hear_the_editor() {
         // Lo que ven Narrador y las herramientas basadas en UIA.
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-        let element = automation.ElementFromHandle(app.editor()).unwrap();
+        // Con el equipo ocupado, Windows puede fallar la primera vez.
+        let element = app.wait_for("elemento accesible", || {
+            automation.ElementFromHandle(app.editor()).ok()
+        });
         println!(
             "UIA: nombre {:?}, tipo {:?}, clase {:?}, proveedor {:?}",
             element.CurrentName().unwrap(),
@@ -1626,6 +1642,147 @@ fn a_folder_remembers_its_open_files() {
 }
 
 #[test]
+fn code_navigation_between_files() {
+    let folder = TempFolder::new("navegar", &["x.txt"]);
+    let write = |name: &str, text: &str| fs::write(folder.0.join(name), text).unwrap();
+    write(
+        "a.cs",
+        "class A {\n  void Uno() { Dos(); }\n  void Dos() { new Cliente(); }\n}\n",
+    );
+    write("b.cs", "namespace N;\nclass Cliente { }\n");
+    write("c.cs", "class C { Cliente x; Nada y; void Dos() { } }\n");
+    let app = App::launch_with(
+        &[&folder.0, &folder.0.join("a.cs")],
+        &folder.0.join("config"),
+    );
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let text = fs::read_to_string(folder.0.join("a.cs")).unwrap();
+    let at = |part: &str| text.find(part).unwrap() as i32;
+    let wait_caret = |position: i32| {
+        app.wait_for(
+            &format!("cursor en {position}, está en {:?}", app.selected()),
+            || (app.selected() == (position, position)).then_some(()),
+        );
+    };
+    let go = |position: i32| app.select(position, position);
+
+    // F12 en el mismo archivo y vuelta con Alt+Izquierda.
+    go(at("Dos();"));
+    app.key(app.editor(), VK_F12);
+    wait_caret(at("Dos() {"));
+    app.command(command::BACK);
+    wait_caret(at("Dos();"));
+    app.command(command::FORWARD);
+    wait_caret(at("Dos() {"));
+
+    // A otro archivo, que se abre en su pestaña, y vuelta.
+    go(at("Cliente()"));
+    app.command(command::DEFINITION);
+    app.wait_title(&folder.title("b.cs"));
+    wait_caret("namespace N;\nclass ".len() as i32);
+    app.wait_focus(app.editor());
+    app.command(command::BACK);
+    app.wait_title(&folder.title("a.cs"));
+    wait_caret(at("Cliente()"));
+
+    // Las referencias se eligen en una lista.
+    app.command(command::REFERENCES);
+    app.dialog();
+    let items = app.wait_for("referencias", || {
+        let items = app.list_items();
+        (items.len() == 3).then_some(items)
+    });
+    assert_eq!(items[0], "a.cs, línea 3: void Dos() { new Cliente(); }");
+    assert_eq!(
+        items[2],
+        "c.cs, línea 1: class C { Cliente x; Nada y; void Dos() { } }"
+    );
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    wait_caret(at("Cliente()"));
+
+    // Símbolos: empieza en el actual, se filtra y se salta.
+    app.command(command::SYMBOLS);
+    app.dialog();
+    let wait_list = |expected: &[&str]| {
+        app.wait_for("símbolos", || (app.list_items() == expected).then_some(()));
+    };
+    wait_list(&[
+        "A, clase, línea 1",
+        "Uno, método de A, línea 2",
+        "Dos, método de A, línea 3",
+    ]);
+    let list = unsafe { GetDlgItem(Some(app.dialog()), field::LIST.into()) }.unwrap();
+    app.wait_for("símbolo actual", || {
+        let position = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+        (position == 2).then_some(())
+    });
+    app.fill(field::FILTER, "uno");
+    wait_list(&["Uno, método de A, línea 2"]);
+    app.press(field::OPEN);
+    app.wait_no_dialog();
+    wait_caret(at("Uno"));
+
+    app.command(command::NEXT_SYMBOL);
+    wait_caret(at("Dos() {"));
+    app.command(command::PREVIOUS_SYMBOL);
+    app.command(command::PREVIOUS_SYMBOL);
+    wait_caret(at("A {"));
+    app.command(command::BLOCK);
+    wait_caret(text.rfind('}').unwrap() as i32);
+    app.command(command::BLOCK);
+    wait_caret(at("{"));
+    app.wait_title(&folder.title("a.cs"));
+}
+
+#[test]
+fn code_navigation_is_spoken() {
+    let folder = TempFolder::new("oir", &["x.txt"]);
+    fs::write(
+        folder.0.join("a.cs"),
+        "class A { void Uno() { Nada(); } }\n",
+    )
+    .unwrap();
+    let app = App::launch_with(
+        &[&folder.0, &folder.0.join("a.cs")],
+        &folder.0.join("config"),
+    );
+    app.wait_window();
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let expect = |id: u16, expected: &str| {
+        app.command(id);
+        let text = heard.recv_timeout(WAIT).unwrap();
+        assert!(text.starts_with(expected), "{text}");
+    };
+    app.select(24, 24);
+    expect(
+        command::DEFINITION,
+        "Definiciones de Nada: ninguna en la carpeta",
+    );
+    expect(command::REFERENCES, "No hay más referencias a Nada");
+    // Un archivo que no se pudo revisar no se calla.
+    let big = fs::File::create(folder.0.join("enorme.cs")).unwrap();
+    big.set_len(3 * 1024 * 1024).unwrap();
+    app.command(command::DEFINITION);
+    let text = heard.recv_timeout(WAIT).unwrap();
+    assert!(text.ends_with(". 1 archivo sin revisar"), "{text}");
+    expect(command::CONTEXT, "método Uno, clase A");
+    expect(command::BACK, "No hay una posición anterior");
+    expect(command::BLOCK, "Final, línea 1");
+    expect(command::PREVIOUS_SYMBOL, "método Uno, línea 1");
+    app.select(8, 8);
+    expect(command::DEFINITION, "No hay ningún nombre");
+    app.command(command::NEW);
+    let _ = heard.recv_timeout(WAIT);
+    expect(command::SYMBOLS, "La navegación de código funciona en");
+}
+
+#[test]
 fn dialog_fields_have_accessible_names() {
     let app = App::start(None);
     let automation: IUIAutomation = unsafe {
@@ -1661,6 +1818,176 @@ fn dialog_fields_have_accessible_names() {
     app.wait_no_dialog();
     app.command(command::GO_TO_LINE);
     check(field::LINE, "Línea, de 1 a 1:", UIA_EditControlTypeId);
+}
+
+/// Impide que otro proceso lea el archivo mientras exista.
+fn block(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).share_mode(0).open(path).unwrap()
+}
+
+#[test]
+fn blocked_preferences_are_never_replaced() {
+    let folder = TempFolder::new("bloqueadas", &["config\\x.txt"]);
+    let config = folder.0.join("config");
+    let file = config.join("preferencias.json");
+    let original = "{ \"puntos\": 30, \"tema\": \"oscuro\" }";
+    fs::write(&file, original).unwrap();
+
+    // Bloqueadas al arrancar: no se pueden dar por inexistentes.
+    let lock = block(&file);
+    let app = App::launch_with(&[], &config);
+    app.wait_window();
+    app.command(command::WRAP);
+    app.answer(CANCEL);
+    app.command(command::PREFERENCES);
+    app.answer(CANCEL);
+    drop(lock);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+    let saved = |points: &str| {
+        app.wait_for("preferencias guardadas", || {
+            let json = fs::read_to_string(&file).ok()?;
+            (json.contains(points) && json.contains("oscuro")).then_some(())
+        });
+    };
+    app.command(command::ZOOM_IN);
+    saved("\"puntos\": 31");
+
+    // Bloqueadas con el programa abierto.
+    let lock = block(&file);
+    let check_config = WM_APP + 2;
+    unsafe { SendMessageW(app.window.get(), check_config, None, None) };
+    drop(lock);
+    app.command(command::ZOOM_IN);
+    saved("\"puntos\": 32");
+}
+
+#[test]
+fn blocked_sessions_are_never_replaced() {
+    let folder = TempFolder::new("sesiones", &["p\\a.txt", "config\\x.txt"]);
+    let config = folder.0.join("config");
+    let file = config.join("sesiones.json");
+    let original = r#"{ "carpetas": [{ "carpeta": "C:\\otra", "archivos": [] }] }"#;
+    fs::write(&file, original).unwrap();
+    let app = App::launch_with(&[&folder.0.join("p")], &config);
+    app.wait_window();
+    let lock = block(&file);
+    app.close();
+    assert!(app.has_exited(WAIT));
+    drop(lock);
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("otra"), "{after}");
+}
+
+#[test]
+fn windows_closed_together_keep_every_session() {
+    let names = ["p1", "p2", "p3", "p4"];
+    let folder = TempFolder::new("juntas", &["p1\\a", "p2\\a", "p3\\a", "p4\\a"]);
+    let config = folder.0.join("config");
+    let apps = names.map(|name| {
+        let project = folder.0.join(name);
+        let app = App::launch_with(&[&project, &project.join("a")], &config);
+        app.wait_window();
+        app.wait_title(&format!("a - {name}"));
+        app
+    });
+    apps.iter().for_each(App::close);
+    assert!(apps.iter().all(|app| app.has_exited(WAIT)));
+    let json = fs::read_to_string(config.join("sesiones.json")).unwrap();
+    for name in names {
+        assert!(json.contains(&format!("{name}\\\\a")), "{name}: {json}");
+    }
+}
+
+#[test]
+fn changes_are_found_even_without_notifications() {
+    let file = TempFile::new("sin avisos.txt", b"x");
+    let app = App::start(Some(&file.0));
+    let mute = || unsafe {
+        // EM_SETEVENTMASK
+        SendMessageW(app.editor(), WM_USER + 69, None, Some(LPARAM(0)));
+    };
+    mute();
+    app.type_text("a");
+    app.command(command::SAVE);
+    // Mientras el editor sustituye el archivo, un instante no se puede leer.
+    app.wait_for("guardado", || {
+        fs::read(&file.0).is_ok_and(|b| b == b"ax").then_some(())
+    });
+    mute();
+    app.type_text("b");
+    app.close();
+    app.answer(FIRST);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(file.bytes(), b"abx");
+}
+
+#[test]
+fn a_very_large_file_is_confirmed_first() {
+    let file = TempFile::new("enorme.txt", b"");
+    let big = fs::OpenOptions::new().write(true).open(&file.0).unwrap();
+    big.set_len(21 * 1024 * 1024).unwrap();
+    drop(big);
+    let app = App::launch(Some(&file.0));
+    app.answer(CANCEL);
+    app.wait_window();
+    app.wait_title("Sin título");
+    assert!(app.find("#32770").is_none(), "cancelar no muestra errores");
+    drop(app);
+
+    // Al aceptar se intenta abrir: son ceros, así que se rechaza por binario.
+    let app = App::launch(Some(&file.0));
+    app.answer(FIRST);
+    app.answer(CANCEL);
+    app.wait_window();
+}
+
+#[test]
+fn a_result_waits_for_the_open_dialog() {
+    let folder = TempFolder::new("esperar", &["x.txt"]);
+    fs::write(folder.0.join("a.cs"), "class A { Otra x; }\n").unwrap();
+    fs::write(folder.0.join("b.cs"), "class Otra { }\n").unwrap();
+    let paths = [&*folder.0, &folder.0.join("a.cs")];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    app.select(10, 10);
+    app.command(command::DEFINITION);
+    app.command(command::FIND);
+    app.dialog();
+    std::thread::sleep(Duration::from_millis(300));
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    app.wait_title(&folder.title("b.cs"));
+}
+
+/// El mensaje que provoca el fallo solo existe al compilar para desarrollo.
+#[cfg(debug_assertions)]
+#[test]
+fn an_internal_error_keeps_a_copy_of_the_changes() {
+    let folder = TempFolder::new("fallo", &["a.txt", "b.txt"]);
+    let config = folder.0.join("config");
+    let paths = [&*folder.0.join("a.txt"), &folder.0.join("b.txt")];
+    let before = fs::read(paths[0]).unwrap();
+    let app = App::launch_with(&paths, &config);
+    app.wait_window();
+    app.command(command::PREVIOUS_TAB);
+    app.wait_title("a.txt");
+    app.type_text("nuevo");
+    app.wait_title("*a.txt, modificado");
+    let fail = WM_APP + 99;
+    unsafe { PostMessageW(Some(app.window.get()), fail, WPARAM(0), LPARAM(0)) }.unwrap();
+    app.answer(CANCEL);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(fs::read(paths[0]).unwrap(), before, "el original no cambia");
+    let copies = fs::read_dir(config.join("recuperados")).unwrap();
+    let copy = copies.map(|c| c.unwrap().path()).next().unwrap();
+    let names: Vec<_> = fs::read_dir(&copy).unwrap().collect();
+    assert_eq!(names.len(), 1, "solo el que tenía cambios");
+    let text = fs::read(copy.join("1-a.txt")).unwrap();
+    assert_eq!(text, [b"nuevo", before.as_slice()].concat());
 }
 
 #[test]

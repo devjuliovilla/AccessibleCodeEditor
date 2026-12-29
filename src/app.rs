@@ -1,11 +1,13 @@
 //! Ventana principal, comandos y ciclo de vida del documento.
 
 use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -29,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::announce::Announcer;
+use crate::background;
 use crate::dialogs::{self, CANCEL};
 use crate::document::{self, DecodeError, Decoded, Fingerprint, Format};
 use crate::editor::{self, Editor, Selection, client_size};
@@ -40,12 +43,27 @@ use crate::preferences::{
     self, COLORS, Color, DEFAULT_FONT_SIZE, FONT_SIZES, Preferences, TAB_WIDTHS, THEMES,
     TREE_SIDES, Theme,
 };
+use crate::recovery;
 use crate::search::{self, GoToError, Query, Step};
 use crate::session::{self, OpenFile, Session};
 use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
+use crate::symbols::{self, Location, Results, Search, Source, Symbol};
 use crate::tabs::Tabs;
 use crate::tree::{self, Tree};
+
+mod coloring;
+mod documents;
+mod editing;
+mod finding;
+mod folder;
+mod menu;
+mod navigation;
+mod rescue;
+mod settings;
+
+use menu::build_menu;
+use rescue::{RUNNING, rescue_on_panic};
 
 pub const CLASS_NAME: PCWSTR = w!("AccessibleCodeEditorWindow");
 
@@ -107,6 +125,15 @@ pub mod command {
     pub const FOCUS_TREE: u16 = 412;
     /// Abre lo elegido en el árbol.
     pub const TREE_OPEN: u16 = 413;
+    pub const SYMBOLS: u16 = 414;
+    pub const DEFINITION: u16 = 415;
+    pub const REFERENCES: u16 = 416;
+    pub const BACK: u16 = 417;
+    pub const FORWARD: u16 = 418;
+    pub const NEXT_SYMBOL: u16 = 419;
+    pub const PREVIOUS_SYMBOL: u16 = 420;
+    pub const CONTEXT: u16 = 421;
+    pub const BLOCK: u16 = 422;
     /// Primeros pasos de los atajos de dos.
     pub const PREFIX: u16 = 600;
     pub const PREFIX_LAST: u16 = 699;
@@ -152,6 +179,8 @@ const TREE_ID: u16 = 4;
 const TREE_PERCENT: i32 = 25;
 /// Resultados que se muestran al abrir por nombre.
 const MAX_RESULTS: usize = 200;
+/// Posiciones que se recuerdan para volver.
+const MAX_PLACES: usize = 100;
 /// Una ventana guardada más pequeña se ignora.
 const MIN_WINDOW: i32 = 100;
 /// Texto y fondo de los temas propios, 0x00BBGGRR.
@@ -161,10 +190,24 @@ const DARK_COLORS: (u32, u32) = (0x00E6_E6E6, 0x001E_1E1E);
 const RESULTS_DELAY: Duration = Duration::from_millis(500);
 const WM_BATCHES: u32 = WM_APP + 1;
 const WM_CHECK_CONFIG: u32 = WM_APP + 2;
+const WM_LOOKUP: u32 = WM_APP + 3;
 const TIMER_HIGHLIGHT: usize = 1;
 const TIMER_PAINT: usize = 2;
 const TIMER_STATUS: usize = 3;
 const TIMER_ANNOUNCE: usize = 4;
+const TIMER_LOOKUP: usize = 5;
+const TIMER_CONFIG: usize = 6;
+/// Espera antes de volver a leer una configuración que otro programa bloquea.
+const CONFIG_RETRY_MS: u32 = 1000;
+/// Espera máxima para escribir sesiones.json si otra ventana lo está usando.
+const STATE_WAIT: Duration = Duration::from_secs(2);
+/// Desde este tamaño abrir un archivo tarda segundos y se pregunta antes.
+const LARGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Un archivo mayor no se abre: el control no podría con él.
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Falla a propósito, para probar la recuperación. No existe en la versión final.
+#[cfg(debug_assertions)]
+const WM_TEST_FAILURE: u32 = WM_APP + 99;
 /// Al cerrarse un menú, NVDA lee el editor y cortaría un aviso inmediato.
 const AFTER_MENU_MS: u32 = 500;
 /// Espera tras la última pulsación antes de volver a analizar.
@@ -253,6 +296,12 @@ impl Doc {
         }))
     }
 
+    /// Compara el texto real con lo guardado.
+    fn differs_from_saved(&self) -> bool {
+        let saved = self.saved.get();
+        self.editor.len() != saved.len || Fingerprint::of(&self.editor.text()) != saved
+    }
+
     fn name(&self) -> String {
         self.file.borrow().as_ref().map_or_else(
             || "Sin título".into(),
@@ -301,6 +350,8 @@ struct App {
     shortcuts_file: RefCell<Option<Vec<u8>>>,
     preferences: RefCell<Preferences>,
     preferences_file: RefCell<Option<Vec<u8>>>,
+    /// Existe un archivo de configuración que no se pudo leer.
+    config_blocked: Cell<bool>,
     tabs: Tabs,
     tree: Tree,
     tree_visible: Cell<bool>,
@@ -313,6 +364,10 @@ struct App {
     active: RefCell<Rc<Doc>>,
     /// Archivos cerrados, para reabrir el último.
     closed: RefCell<Vec<PathBuf>>,
+    /// Posiciones a las que volver y avanzar tras un salto.
+    back: RefCell<Vec<Place>>,
+    forward: RefCell<Vec<Place>>,
+    lookup: RefCell<Option<Lookup>>,
     announcer: Announcer,
     /// La orden en curso se eligió en un menú, no con un atajo.
     from_menu: Cell<bool>,
@@ -342,6 +397,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         let app = App::create()?;
         // La ventana solo recibe este puntero mientras `app` sigue vivo.
         SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, &raw const *app as isize);
+        rescue_on_panic(&app);
         for path in paths {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() {
@@ -369,117 +425,27 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
                 DispatchMessageW(&message);
             }
         }
+        RUNNING.take();
         Ok(())
     }
 }
 
-type MenuItem = Option<(u16, &'static str)>;
+/// Un punto del recorrido. Si el documento se cerró, se abre de nuevo.
+struct Place {
+    doc: Weak<Doc>,
+    path: Option<PathBuf>,
+    position: usize,
+}
 
-fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
-    const FILE: &[MenuItem] = &[
-        Some((command::NEW, "&Nuevo")),
-        Some((command::NEW_WINDOW, "Nueva &ventana")),
-        Some((command::OPEN, "&Abrir…")),
-        Some((command::OPEN_FOLDER, "Abrir carpe&ta…")),
-        Some((command::QUICK_OPEN, "Abrir por n&ombre…")),
-        None,
-        Some((command::SAVE, "&Guardar")),
-        Some((command::SAVE_AS, "Guardar &como…")),
-        None,
-        Some((command::CLOSE, "Ce&rrar documento")),
-        Some((command::REOPEN, "Rea&brir el último cerrado")),
-        Some((command::CLOSE_FOLDER, "C&errar carpeta")),
-        None,
-        Some((command::PREFERENCES, "Pre&ferencias…")),
-        Some((command::EDIT_SHORTCUTS, "&Personalizar atajos")),
-        None,
-        Some((command::EXIT, "&Salir\tAlt+F4")),
-    ];
-    const EDIT: &[MenuItem] = &[
-        Some((command::UNDO, "&Deshacer")),
-        Some((command::REDO, "&Rehacer")),
-        None,
-        Some((command::CUT, "Cor&tar")),
-        Some((command::COPY, "&Copiar")),
-        Some((command::PASTE, "&Pegar")),
-        None,
-        Some((command::SELECT_ALL, "&Seleccionar todo")),
-        None,
-        Some((command::FIND, "&Buscar…")),
-        Some((command::FIND_NEXT, "Resultado si&guiente")),
-        Some((command::FIND_PREVIOUS, "Resultado a&nterior")),
-        Some((command::REPLACE, "Reempla&zar…")),
-        None,
-        Some((command::MOVE_UP, "Mover línea &arriba")),
-        Some((command::MOVE_DOWN, "Mover línea aba&jo")),
-        Some((command::DUPLICATE, "Dup&licar línea")),
-        Some((command::DELETE_LINE, "El&iminar línea")),
-        Some((command::COMMENT, "C&omentar o descomentar")),
-        Some((command::INDENT, "A&umentar sangría")),
-        Some((command::OUTDENT, "R&educir sangría\tMayús+Tab")),
-        None,
-        Some((command::READ_ONLY, "Solo lect&ura")),
-    ];
-    const VIEW: &[MenuItem] = &[
-        Some((command::COLOR, "&Colorear sintaxis")),
-        Some((command::LANGUAGE, "Elegir &lenguaje…")),
-        Some((command::WRAP, "Ajuste de lí&nea")),
-        None,
-        Some((command::ZOOM_IN, "Letra más &grande")),
-        Some((command::ZOOM_OUT, "Letra más pe&queña")),
-        Some((command::ZOOM_RESET, "&Tamaño original")),
-        None,
-        Some((command::TOGGLE_TREE, "Mostrar car&peta")),
-        Some((command::REFRESH_FOLDER, "&Actualizar carpeta")),
-    ];
-    const NAVIGATE: &[MenuItem] = &[
-        Some((command::GO_TO_LINE, "Ir a la &línea…")),
-        Some((command::GO_START, "Ir al &principio\tCtrl+Inicio")),
-        Some((command::GO_END, "Ir al &final\tCtrl+Fin")),
-        None,
-        Some((command::SCROLL_UP, "Desplazar a&rriba")),
-        Some((command::SCROLL_DOWN, "Desplazar a&bajo")),
-        None,
-        Some((command::NEXT_TAB, "Documento &siguiente")),
-        Some((command::PREVIOUS_TAB, "Documento a&nterior")),
-        Some((command::FOCUS_TREE, "Ir a la &carpeta")),
-        Some((command::NEXT_REGION, "Cambiar de &zona")),
-        None,
-        Some((command::REPORT, "Posición y &estado")),
-    ];
-    const HELP: &[MenuItem] = &[
-        Some((command::SHORTCUTS, "&Atajos de teclado")),
-        Some((command::ABOUT, "A&cerca de AccessibleCodeEditor")),
-    ];
-    // SAFETY: los menús pasan a ser propiedad de la ventana.
-    unsafe {
-        let bar = CreateMenu()?;
-        for (title, items) in [
-            ("&Archivo", FILE),
-            ("&Edición", EDIT),
-            ("&Ver", VIEW),
-            ("&Navegación", NAVIGATE),
-            ("A&yuda", HELP),
-        ] {
-            let popup = CreatePopupMenu()?;
-            for item in items {
-                match item {
-                    Some((id, text)) => {
-                        let mut text = (*text).to_owned();
-                        let keys = shortcuts.label(*id);
-                        if !keys.is_empty() {
-                            text.push_str(if text.contains('\t') { " o " } else { "\t" });
-                            text.push_str(&keys);
-                        }
-                        AppendMenuW(popup, MF_STRING, usize::from(*id), &HSTRING::from(text))?;
-                    }
-                    None => AppendMenuW(popup, MF_SEPARATOR, 0, None)?,
-                }
-            }
-            AppendMenuW(bar, MF_POPUP, popup.0 as usize, &HSTRING::from(title))?;
-        }
-        Ok(bar)
-    }
+/// Búsqueda en marcha en los archivos de la carpeta.
+struct Lookup {
+    results: Receiver<Results>,
+    cancelled: Arc<AtomicBool>,
+    search: Search,
+    name: String,
+    /// Si el cursor se mueve, el resultado ya no interesa.
+    doc: Rc<Doc>,
+    position: usize,
 }
 
 /// Nombre accesible de un control, sin sustituir su proveedor nativo.
@@ -529,7 +495,8 @@ impl App {
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             });
-            let preferences = match read_config(preferences::path()) {
+            // Si no se puede leer, se avisa y se reintenta con la ventana visible.
+            let preferences = match read_config(preferences::path()).ok().flatten() {
                 Some(content) => Preferences::parse(&config_text(&content)).0,
                 None => Preferences::default(),
             };
@@ -583,6 +550,7 @@ impl App {
                 preferences: RefCell::new(preferences),
                 // Se vuelve a leer con la ventana visible para avisar de errores.
                 preferences_file: RefCell::new(None),
+                config_blocked: Cell::new(false),
                 tabs,
                 tree,
                 tree_visible: Cell::new(true),
@@ -591,6 +559,9 @@ impl App {
                 docs: RefCell::new(vec![blank.clone()]),
                 active: RefCell::new(blank),
                 closed: RefCell::default(),
+                back: RefCell::default(),
+                forward: RefCell::default(),
+                lookup: RefCell::default(),
                 announcer: Announcer::new(hwnd),
                 from_menu: Cell::new(false),
                 pending_announcement: RefCell::default(),
@@ -623,6 +594,11 @@ impl App {
         let previous = self.busy.replace(true);
         let result = show();
         self.busy.set(previous);
+        if !previous && self.lookup.borrow().is_some() {
+            // Un resultado que llegó con el diálogo abierto. Se espera a que el
+            // lector termine con el cambio de foco.
+            self.set_timer(TIMER_LOOKUP, AFTER_MENU_MS);
+        }
         // SAFETY: ventana propia.
         let _ = unsafe { SetFocus(Some(self.doc().editor.hwnd())) };
         result
@@ -766,1775 +742,6 @@ impl App {
         }
     }
 
-    // ----- Documento -----
-
-    /// Compara con lo guardado. Deshacer hasta ese punto limpia la marca.
-    fn refresh_modified(&self) {
-        let saved = self.doc().saved.get();
-        let modified = self.doc().editor.len() != saved.len
-            || Fingerprint::of(&self.doc().editor.text()) != saved;
-        if self.doc().modified.replace(modified) != modified {
-            self.refresh_title();
-            self.refresh_status();
-        }
-    }
-
-    fn on_change(&self) {
-        self.next_revision();
-        self.doc().painted.set(false);
-        self.painting.take();
-        self.refresh_modified();
-        self.set_timer(TIMER_HIGHLIGHT, HIGHLIGHT_DELAY_MS);
-        self.set_timer(TIMER_STATUS, STATUS_DELAY_MS);
-    }
-
-    /// Documento activo.
-    fn doc(&self) -> Rc<Doc> {
-        self.active.borrow().clone()
-    }
-
-    fn index_of(&self, doc: &Rc<Doc>) -> usize {
-        let docs = self.docs.borrow();
-        docs.iter().position(|d| Rc::ptr_eq(d, doc)).unwrap_or(0)
-    }
-
-    fn new_doc(&self, text: &[u16], format: Format, file: Option<FileInfo>) -> Option<Rc<Doc>> {
-        match Doc::create(self.hwnd, text, format, file) {
-            Ok(Some(doc)) => {
-                apply_look(&doc.editor, &self.preferences.borrow(), None);
-                Some(Rc::new(doc))
-            }
-            Ok(None) => {
-                self.error(
-                    "No se abrió el archivo para no dañarlo.",
-                    "Contiene caracteres que el editor no puede conservar con exactitud.",
-                );
-                None
-            }
-            Err(e) => {
-                self.error("No se pudo crear el editor.", &e.message());
-                None
-            }
-        }
-    }
-
-    /// Añade una pestaña al final y pasa a ella.
-    fn add(&self, doc: Rc<Doc>) {
-        let index = self.docs.borrow().len();
-        self.tabs.insert(index, &doc.label());
-        self.docs.borrow_mut().push(doc);
-        self.activate(index);
-    }
-
-    /// Pone un documento en el lugar de otro, que se cierra.
-    fn replace(&self, old: &Rc<Doc>, new: Rc<Doc>) {
-        // Al recargar se conserva lo que la persona eligió para el archivo.
-        let same_file = match (&*old.file.borrow(), &*new.file.borrow()) {
-            (Some(a), Some(b)) => a.path == b.path,
-            _ => false,
-        };
-        if same_file {
-            new.chosen_language
-                .replace(old.chosen_language.borrow().clone());
-            new.locked.set(old.locked.get());
-            new.editor.set_read_only(new.is_read_only());
-        }
-        let index = self.index_of(old);
-        self.docs.borrow_mut()[index] = new;
-        self.activate(index);
-        old.editor.destroy();
-    }
-
-    fn activate(&self, index: usize) {
-        let Some(new) = self.docs.borrow().get(index).cloned() else {
-            return;
-        };
-        let old = self.active.replace(new.clone());
-        self.tabs.select(index);
-        if !Rc::ptr_eq(&old, &new) {
-            // El motor de color solo recuerda un documento.
-            let ack = self.ack.get();
-            old.painted
-                .set(old.painted.get() || (ack.done && ack.revision == self.revision.get()));
-            old.color_reset.set(true);
-            self.kill_timer(TIMER_HIGHLIGHT);
-            self.kill_timer(TIMER_PAINT);
-            self.painting.take();
-            self.next_revision();
-        }
-        // El lector dice este nombre cuando el foco llega al texto.
-        let _ = name_window(
-            new.editor.hwnd(),
-            &format!("{}, editor de código", new.label()),
-        );
-        self.layout();
-        // SAFETY: ventanas propias. El foco pasa al nuevo editor antes de
-        // ocultar el anterior, para que el lector no se quede sin foco.
-        unsafe {
-            let _ = ShowWindow(new.editor.hwnd(), SW_SHOW);
-            if GetFocus() != self.tabs.hwnd() {
-                let _ = SetFocus(Some(new.editor.hwnd()));
-            }
-            if !Rc::ptr_eq(&old, &new) {
-                let _ = ShowWindow(old.editor.hwnd(), SW_HIDE);
-            }
-            if IsWindowVisible(self.hwnd).as_bool() && new.scroll_to_caret.take() {
-                new.editor.show(new.editor.selection());
-            }
-        }
-        self.refresh_title();
-        self.refresh_status();
-        if !new.painted.get() {
-            if !self.color_enabled.get() {
-                self.remove_colors();
-                new.painted.set(true);
-            }
-            self.request_highlight();
-        }
-    }
-
-    /// Invalida lo que el hilo de coloreado tenga en curso.
-    fn next_revision(&self) {
-        self.revision.set(self.revision.get() + 1);
-        if let Some(worker) = self.worker.get() {
-            worker.cancel_before(self.revision.get());
-        }
-    }
-
-    /// Pasa a la pestaña siguiente o anterior, dando la vuelta.
-    fn cycle(&self, forward: bool) {
-        let count = self.docs.borrow().len();
-        if count == 1 {
-            self.announce("Solo hay un documento abierto");
-            return;
-        }
-        let step = if forward { 1 } else { count - 1 };
-        self.activate((self.index_of(&self.doc()) + step) % count);
-    }
-
-    fn close_document(&self) {
-        let doc = self.doc();
-        if !self.resolve_changes() {
-            return;
-        }
-        if let Some(file) = doc.file.borrow().as_ref() {
-            self.closed.borrow_mut().push(file.path.clone());
-        }
-        let name = doc.name();
-        if self.docs.borrow().len() == 1 {
-            if let Some(blank) = self.new_doc(&[], Format::default(), None) {
-                self.replace(&doc, blank);
-                self.announce("Documento cerrado");
-            }
-            return;
-        }
-        let index = self.index_of(&doc);
-        self.docs.borrow_mut().remove(index);
-        self.tabs.remove(index);
-        self.activate(index.min(self.docs.borrow().len() - 1));
-        doc.editor.destroy();
-        self.announce(&format!("Cerrado {name}. Activo, {}", self.doc().label()));
-    }
-
-    fn reopen(&self) {
-        let path = self.closed.borrow_mut().pop();
-        match path {
-            Some(path) => {
-                if self.load(&path) {
-                    self.announce(&format!("Abierto {}", self.display_name()));
-                }
-            }
-            None => self.announce("No hay documentos cerrados que reabrir"),
-        }
-    }
-
-    /// Pestaña que ya tiene abierto un archivo.
-    fn find_open(&self, path: &Path) -> Option<usize> {
-        let docs = self.docs.borrow();
-        docs.iter().position(|doc| {
-            let file = doc.file.borrow();
-            file.as_ref().is_some_and(|f| same_file(&f.path, path))
-        })
-    }
-
-    /// Lee un archivo en un documento nuevo, sin tocar los que hay abiertos.
-    fn read(&self, path: &Path) -> Option<Rc<Doc>> {
-        match read_file(path) {
-            Ok((decoded, info)) => self.new_doc(&decoded.text, decoded.format, Some(info)),
-            Err((message, detail)) => {
-                self.error(message, &detail);
-                None
-            }
-        }
-    }
-
-    /// Abre un archivo en su pestaña, o pasa a ella si ya estaba abierto.
-    fn load(&self, path: &Path) -> bool {
-        if let Some(index) = self.find_open(path) {
-            self.activate(index);
-            return true;
-        }
-        let Some(doc) = self.read(path) else {
-            return false;
-        };
-        let current = self.doc();
-        let blank =
-            current.file.borrow().is_none() && !current.modified.get() && current.editor.is_empty();
-        if blank {
-            self.replace(&current, doc);
-        } else {
-            self.add(doc);
-        }
-        if self.is_read_only() {
-            self.error(
-                "El archivo es de solo lectura.",
-                "Puedes leerlo y usar Guardar como para crear una copia editable.",
-            );
-        }
-        true
-    }
-
-    /// Resuelve los cambios de todos los documentos antes de salir.
-    fn resolve_all(&self) -> bool {
-        const SAVE: i32 = 1001;
-        const DISCARD: i32 = 1002;
-        let changed: Vec<Rc<Doc>> = {
-            let docs = self.docs.borrow();
-            docs.iter().filter(|d| d.modified.get()).cloned().collect()
-        };
-        if let [only] = changed.as_slice() {
-            self.activate(self.index_of(only));
-            return self.resolve_changes();
-        }
-        if changed.is_empty() {
-            return true;
-        }
-        let names: Vec<String> = changed.iter().map(|d| d.name()).collect();
-        let answer = self.ask(
-            &format!("Hay {} documentos con cambios. ¿Guardarlos?", changed.len()),
-            &format!(
-                "{}\nSi los descartas, no se podrán recuperar.",
-                names.join("\n")
-            ),
-            &[
-                (SAVE, "&Guardar todos"),
-                (DISCARD, "&Descartar todos"),
-                (CANCEL, "&Cancelar"),
-            ],
-        );
-        match answer {
-            SAVE => changed.iter().all(|doc| {
-                self.activate(self.index_of(doc));
-                self.save()
-            }),
-            DISCARD => true,
-            _ => false,
-        }
-    }
-
-    /// `true` si se puede sustituir o cerrar el documento actual.
-    fn resolve_changes(&self) -> bool {
-        const SAVE: i32 = 1001;
-        const DISCARD: i32 = 1002;
-        if !self.doc().modified.get() {
-            return true;
-        }
-        let answer = self.ask(
-            &format!("¿Guardar los cambios de {}?", self.display_name()),
-            "Si los descartas, no se podrán recuperar.",
-            &[
-                (SAVE, "&Guardar"),
-                (DISCARD, "&Descartar"),
-                (CANCEL, "&Cancelar"),
-            ],
-        );
-        match answer {
-            SAVE => self.save(),
-            DISCARD => true,
-            _ => false,
-        }
-    }
-
-    fn open(&self) {
-        match self.modal(|| dialogs::open_file(self.hwnd)) {
-            Ok(Some(path)) => {
-                if self.load(&path) {
-                    self.announce(&format!("Abierto {}", self.display_name()));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => self.error("No se pudo mostrar el diálogo de abrir.", &e.message()),
-        }
-    }
-
-    fn save(&self) -> bool {
-        const RELOAD: i32 = 1001;
-        const SAVE_AS: i32 = 1002;
-        const OVERWRITE: i32 = 1003;
-        let current = self
-            .doc()
-            .file
-            .borrow()
-            .as_ref()
-            .map(|f| (f.path.clone(), f.stamp, f.read_only));
-        let Some((path, stamp, read_only)) = current else {
-            return self.save_as();
-        };
-        if read_only {
-            let answer = self.ask(
-                "El archivo es de solo lectura.",
-                "Puedes guardar una copia con otro nombre.",
-                &[(SAVE_AS, "&Guardar como"), (CANCEL, "&Cancelar")],
-            );
-            return answer == SAVE_AS && self.save_as();
-        }
-        let state = match storage::disk_state(&path, stamp) {
-            Ok(state) => state,
-            Err(e) => {
-                self.save_failed(&path, &e);
-                return false;
-            }
-        };
-        if state == DiskState::Same && !self.doc().modified.get() {
-            self.announce("No hay cambios que guardar");
-            return true;
-        }
-        if state != DiskState::Same {
-            let (question, buttons): (_, &[(i32, &str)]) = if state == DiskState::Missing {
-                (
-                    "El archivo ya no existe en el disco.",
-                    &[
-                        (SAVE_AS, "&Guardar como"),
-                        (OVERWRITE, "&Crear de nuevo"),
-                        (CANCEL, "&Cancelar"),
-                    ],
-                )
-            } else {
-                (
-                    "Otro programa cambió el archivo.",
-                    &[
-                        (SAVE_AS, "&Guardar como"),
-                        (RELOAD, "&Recargar y perder mis cambios"),
-                        (OVERWRITE, "&Sobrescribir"),
-                        (CANCEL, "&Cancelar"),
-                    ],
-                )
-            };
-            match self.ask(question, &path.display().to_string(), buttons) {
-                SAVE_AS => return self.save_as(),
-                RELOAD => {
-                    let old = self.doc();
-                    if let Some(new) = self.read(&path) {
-                        self.replace(&old, new);
-                        self.announce("Archivo recargado");
-                    }
-                    return false;
-                }
-                OVERWRITE => {}
-                _ => return false,
-            }
-        }
-        self.write(&path)
-    }
-
-    fn save_as(&self) -> bool {
-        let current = self.doc().file.borrow().as_ref().map(|f| f.path.clone());
-        match self.modal(|| dialogs::save_file(self.hwnd, current.as_deref())) {
-            Ok(Some(path)) => {
-                let open = self.find_open(&path);
-                if open.is_some_and(|i| i != self.index_of(&self.doc())) {
-                    self.error(
-                        "Ese archivo está abierto en otra pestaña.",
-                        "Elige otro nombre o cierra antes esa pestaña. No se guardó nada.",
-                    );
-                    return false;
-                }
-                self.write(&path)
-            }
-            Ok(None) => false,
-            Err(e) => {
-                self.error("No se pudo mostrar el diálogo de guardar.", &e.message());
-                false
-            }
-        }
-    }
-
-    fn save_failed(&self, path: &Path, error: &std::io::Error) {
-        self.error(
-            "No se pudo guardar.",
-            &format!(
-                "{}\nEl documento sigue abierto con tus cambios.",
-                describe(path, error)
-            ),
-        );
-    }
-
-    fn write(&self, path: &Path) -> bool {
-        const NORMALIZE: i32 = 1001;
-        let mut format = self.doc().format.get();
-        if format.mixed_eol {
-            let label = format.eol.label();
-            let answer = self.ask(
-                "El archivo mezcla distintos saltos de línea.",
-                &format!("Para guardarlo, todos pasarán a ser {label}."),
-                &[
-                    (NORMALIZE, &format!("&Guardar con {label}")),
-                    (CANCEL, "&Cancelar"),
-                ],
-            );
-            if answer != NORMALIZE {
-                return false;
-            }
-            format.mixed_eol = false;
-        }
-        let text = self.doc().editor.text();
-        let Ok(bytes) = document::encode(&text, format) else {
-            self.error(
-                "No se pudo guardar.",
-                "El texto contiene un carácter Unicode incompleto. El documento sigue abierto con tus cambios.",
-            );
-            return false;
-        };
-        let is_new = !path.exists();
-        if let Err(e) = storage::save(path, &bytes) {
-            self.save_failed(path, &e);
-            return false;
-        }
-        let renamed = self
-            .doc()
-            .file
-            .borrow()
-            .as_ref()
-            .is_none_or(|f| f.path.extension() != path.extension());
-        *self.doc().file.borrow_mut() = Some(FileInfo {
-            path: path.to_path_buf(),
-            stamp: Stamp::of(&bytes),
-            read_only: false,
-        });
-        self.doc().editor.set_read_only(false);
-        self.doc().format.set(format);
-        self.doc().saved.set(Fingerprint::of(&text));
-        self.refresh_modified();
-        self.refresh_title();
-        self.refresh_status();
-        if renamed {
-            self.doc().color_reset.set(true);
-            self.request_highlight();
-        }
-        if is_new && self.tree.root().is_some_and(|root| path.starts_with(root)) {
-            self.tree.refresh();
-        }
-        self.announce(&format!("Guardado {}", self.display_name()));
-        self.request_config_check();
-        true
-    }
-
-    // ----- Buscar y reemplazar -----
-
-    /// Texto que se propone al buscar: la selección, si cabe en una línea, o lo
-    /// último que se buscó.
-    fn suggested_search(&self) -> String {
-        let Selection { start, end } = self.doc().editor.selection();
-        let selected = if (1..=MAX_SUGGESTION).contains(&(end - start)) {
-            self.doc().editor.text_range(start, end)
-        } else {
-            Vec::new()
-        };
-        if selected.is_empty() || selected.contains(&document::CR) {
-            String::from_utf16_lossy(&self.query.borrow().text)
-        } else {
-            String::from_utf16_lossy(&selected)
-        }
-    }
-
-    fn show_search(&self, replacing: bool) {
-        let suggestion = self.suggested_search();
-        let replacement = String::from_utf16_lossy(&self.replacement.borrow());
-        let (match_case, whole_word) = {
-            let query = self.query.borrow();
-            (query.match_case, query.whole_word)
-        };
-        let mut fields = vec![Field::Text("&Buscar:", field::FIND, &suggestion)];
-        let mut buttons = vec![
-            (field::NEXT, "Buscar &siguiente"),
-            (field::PREVIOUS, "Buscar &anterior"),
-        ];
-        if replacing {
-            fields.push(Field::Text(
-                "Reemplazar p&or:",
-                field::REPLACE,
-                &replacement,
-            ));
-            buttons.push((field::REPLACE_ONE, "&Reemplazar"));
-            buttons.push((field::REPLACE_ALL, "Reemplazar todo"));
-        }
-        fields.push(Field::Check(
-            "Coincidir &mayúsculas",
-            field::MATCH_CASE,
-            match_case,
-        ));
-        fields.push(Field::Check(
-            "Solo &palabras completas",
-            field::WHOLE_WORD,
-            whole_word,
-        ));
-        let title = if replacing { "Reemplazar" } else { "Buscar" };
-        let on_button = |form: &Form, button| {
-            let query = Query {
-                text: form.text(field::FIND),
-                match_case: form.is_checked(field::MATCH_CASE),
-                whole_word: form.is_checked(field::WHOLE_WORD),
-            };
-            if query.text.is_empty() {
-                form.say("Escribe el texto que quieres buscar.");
-                return false;
-            }
-            *self.query.borrow_mut() = query;
-            if replacing {
-                *self.replacement.borrow_mut() = form.text(field::REPLACE);
-            }
-            match button {
-                field::REPLACE_ONE => {
-                    let text = self.replace_one();
-                    form.say(&text);
-                    false
-                }
-                field::REPLACE_ALL => self.replace_all(form),
-                _ => match self.find(button == field::NEXT) {
-                    // Al buscar se vuelve al texto; al reemplazar se sigue aquí.
-                    Some(text) if !replacing => {
-                        self.announce_later(&text);
-                        true
-                    }
-                    Some(text) => {
-                        form.say(&text);
-                        false
-                    }
-                    None => {
-                        form.say("Sin resultados.");
-                        false
-                    }
-                },
-            }
-        };
-        self.show_form(title, &fields, &buttons, &on_button);
-    }
-
-    fn show_form(
-        &self,
-        title: &str,
-        fields: &[Field],
-        buttons: &[(u16, &str)],
-        on_button: &dyn Fn(&Form, u16) -> bool,
-    ) {
-        let keys = if buttons.iter().any(|b| b.0 == field::REPLACE_ALL) {
-            self.shortcuts
-                .borrow()
-                .accelerators_for(command::REPLACE_ALL, field::REPLACE_ALL)
-        } else {
-            Vec::new()
-        };
-        let shown = self.modal(|| form::show(self.hwnd, title, fields, buttons, &keys, on_button));
-        if let Err(e) = shown {
-            self.error("No se pudo mostrar el diálogo.", &e.message());
-        }
-    }
-
-    /// Selecciona la aparición siguiente o anterior y la describe.
-    fn find(&self, forward: bool) -> Option<String> {
-        let text = self.doc().editor.text();
-        let all = search::find_all(&text, &self.query.borrow());
-        let Selection { start, end } = self.doc().editor.selection();
-        let Step {
-            found,
-            number,
-            total,
-            wrapped,
-        } = search::step(&all, start, end, forward)?;
-        self.doc().editor.show(Selection {
-            start: found.start,
-            end: found.end,
-        });
-        let turn = match (wrapped, forward) {
-            (false, _) => "",
-            (true, true) => "Desde el principio. ",
-            (true, false) => "Desde el final. ",
-        };
-        Some(format!(
-            "{turn}{number} de {total}, {}",
-            self.describe_line(found.start)
-        ))
-    }
-
-    fn find_again(&self, forward: bool) {
-        if self.query.borrow().text.is_empty() {
-            self.show_search(false);
-        } else {
-            let text = self.find(forward);
-            self.announce(text.as_deref().unwrap_or("Sin resultados"));
-        }
-    }
-
-    /// Número y contenido de una línea, para anunciarla.
-    fn describe_line(&self, position: usize) -> String {
-        let start = self.doc().editor.line_start(position);
-        let end = (start + MAX_SPOKEN_LINE).min(self.doc().editor.len());
-        let mut content = self.doc().editor.text_range(start, end);
-        let stop = content.iter().position(|&u| u == document::CR);
-        content.truncate(stop.unwrap_or(content.len()));
-        let content = String::from_utf16_lossy(&content);
-        let content = match content.trim() {
-            "" => "en blanco",
-            text => text,
-        };
-        format!(
-            "línea {}: {content}",
-            self.doc().editor.line_of(position) + 1
-        )
-    }
-
-    /// Reemplaza la selección si es un resultado y pasa al siguiente.
-    fn replace_one(&self) -> String {
-        let Selection { start, end } = self.doc().editor.selection();
-        let is_match = search::find_all(&self.doc().editor.text(), &self.query.borrow())
-            .iter()
-            .any(|m| (m.start, m.end) == (start, end));
-        if !is_match {
-            return self.find(true).unwrap_or_else(|| "Sin resultados.".into());
-        }
-        let text = self.replacement.borrow().clone();
-        let caret = start + text.len();
-        let edit = Edit {
-            start,
-            end,
-            text,
-            selection: Selection {
-                start: caret,
-                end: caret,
-            },
-        };
-        if let Err(reason) = self.edit(&edit) {
-            return reason;
-        }
-        match self.find(true) {
-            Some(next) => format!("Reemplazado. {next}"),
-            None => "Reemplazado. No quedan más.".into(),
-        }
-    }
-
-    /// Devuelve si el diálogo debe cerrarse.
-    fn replace_all(&self, form: &Form) -> bool {
-        const REPLACE: i32 = 1001;
-        let text = self.doc().editor.text();
-        let all = search::find_all(&text, &self.query.borrow());
-        let with = self.replacement.borrow().clone();
-        let Some((span, replaced)) = search::replace_all(&text, &all, &with) else {
-            form.say("Sin resultados.");
-            return false;
-        };
-        let answer = dialogs::ask(
-            Some(form.hwnd()),
-            &format!("¿Reemplazar {}?", plural(all.len(), "resultado")),
-            &format!(
-                "Buscar: {}\nReemplazar por: {}\nDespués puedes deshacerlo con Ctrl+Z.",
-                String::from_utf16_lossy(&self.query.borrow().text),
-                match String::from_utf16_lossy(&with).as_str() {
-                    "" => "nada, se borrará",
-                    text => text,
-                },
-            ),
-            &[(REPLACE, "&Reemplazar"), (CANCEL, "&Cancelar")],
-        );
-        if answer != REPLACE {
-            return false;
-        }
-        let edit = Edit {
-            start: span.start,
-            end: span.end,
-            text: replaced,
-            selection: Selection {
-                start: span.start,
-                end: span.start,
-            },
-        };
-        match self.edit(&edit) {
-            Ok(()) => {
-                self.announce_later(&plural(all.len(), "reemplazo"));
-                true
-            }
-            Err(reason) => {
-                form.say(&reason);
-                false
-            }
-        }
-    }
-
-    fn show_go_to_line(&self) {
-        let count = self.doc().editor.line_count();
-        let current = self.doc().editor.line_of(self.doc().editor.selection().end) + 1;
-        let on_button = |form: &Form, _| {
-            let input = String::from_utf16_lossy(&form.text(field::LINE));
-            match search::go_to(&self.doc().editor.text(), &input) {
-                Ok(position) => {
-                    self.doc().editor.show(Selection {
-                        start: position,
-                        end: position,
-                    });
-                    let line = self.describe_line(position);
-                    self.announce_later(&line);
-                    true
-                }
-                Err(GoToError::NotANumber) => {
-                    form.say("Escribe un número de línea, o línea y columna como 12:5.");
-                    false
-                }
-                Err(GoToError::OutOfRange) => {
-                    form.say(&format!("La línea debe estar entre 1 y {count}."));
-                    false
-                }
-            }
-        };
-        self.show_form(
-            "Ir a la línea",
-            &[Field::Text(
-                &format!("&Línea, de 1 a {count}:"),
-                field::LINE,
-                &current.to_string(),
-            )],
-            &[(field::GO, "&Ir")],
-            &on_button,
-        );
-    }
-
-    // ----- Líneas -----
-
-    /// Aplica una edición calculada. El error es el texto para la persona.
-    fn edit(&self, edit: &Edit) -> std::result::Result<(), String> {
-        if self.is_read_only() {
-            return Err("El archivo es de solo lectura".into());
-        }
-        // El texto sustituido pierde sus colores aunque la línea no cambie.
-        self.doc().color_reset.set(true);
-        self.doc().block_edits.set(true);
-        self.doc()
-            .editor
-            .apply(edit)
-            .map_err(|e| format!("No se pudo cambiar el texto. {}", e.message()))
-    }
-
-    /// La sangría que ya usa el documento o, si no tiene, la preferida.
-    fn indent_unit(&self, text: &[u16]) -> Vec<u16> {
-        lines::indent_unit(text).unwrap_or_else(|| {
-            let preferences = self.preferences.borrow();
-            if preferences.spaces {
-                vec![u16::from(b' '); preferences.tab_width as usize]
-            } else {
-                vec![u16::from(b'\t')]
-            }
-        })
-    }
-
-    /// Devuelve `false` si el control debe insertar su propio tabulador, que
-    /// así se deshace junto con lo escrito alrededor.
-    fn insert_tab(&self) -> bool {
-        if self.is_read_only() {
-            return true;
-        }
-        let editor = &self.doc().editor;
-        let start = editor.selection().start;
-        let unit = self.indent_unit(&editor.text());
-        if unit.first() == Some(&u16::from(b'\t')) {
-            return false;
-        }
-        let column = start - editor.line_start(start).min(start);
-        editor.insert(&lines::tab_text(&unit, column));
-        true
-    }
-
-    fn edit_lines(&self, id: u16) {
-        let text = self.doc().editor.text();
-        let selection = self.doc().editor.selection();
-        let count = lines::count(&text, selection);
-        let subject = if count == 1 {
-            "Línea".to_owned()
-        } else {
-            format!("{count} líneas")
-        };
-        let ending = if count == 1 { "" } else { "s" };
-        let mut commented = false;
-        let (edit, impossible) = match id {
-            command::MOVE_UP => (
-                lines::move_up(&text, selection),
-                "Ya está al principio del documento",
-            ),
-            command::MOVE_DOWN => (
-                lines::move_down(&text, selection),
-                "Ya está al final del documento",
-            ),
-            command::DUPLICATE => (Some(lines::duplicate(&text, selection)), ""),
-            command::DELETE_LINE => (lines::delete(&text, selection), "No hay nada que eliminar"),
-            command::INDENT => (
-                lines::indent(&text, selection, &self.indent_unit(&text)),
-                "No hay texto al que dar sangría",
-            ),
-            command::OUTDENT => (
-                lines::outdent(&text, selection, &self.indent_unit(&text)),
-                "No hay sangría que quitar",
-            ),
-            _ => {
-                let Some(token) =
-                    lines::comment_token(&self.doc().language_name().unwrap_or_default())
-                else {
-                    self.announce("Este tipo de archivo no tiene comentarios de línea");
-                    return;
-                };
-                let result = lines::toggle_comment(&text, selection, token);
-                commented = result.as_ref().is_some_and(|r| r.1);
-                (result.map(|r| r.0), "No hay texto que comentar")
-            }
-        };
-        let Some(edit) = edit else {
-            self.announce(impossible);
-            return;
-        };
-        if let Err(reason) = self.edit(&edit) {
-            self.announce(&reason);
-            return;
-        }
-        let place = self.doc().editor.line_of(edit.selection.start) + 1;
-        let message = match id {
-            command::MOVE_UP | command::MOVE_DOWN => {
-                format!("{subject} movida{ending} a la línea {place}")
-            }
-            command::DUPLICATE => format!("{subject} duplicada{ending} en la línea {place}"),
-            command::DELETE_LINE => format!(
-                "{subject} eliminada{ending}. Ahora, {}",
-                self.describe_line(edit.selection.start)
-            ),
-            command::INDENT => "Sangría aumentada".into(),
-            command::OUTDENT => "Sangría reducida".into(),
-            _ if commented => format!("{subject} comentada{ending}"),
-            _ => format!("{subject} descomentada{ending}"),
-        };
-        self.announce(&message);
-    }
-
-    /// Cada ventana es un proceso aparte: si una falla, las demás siguen.
-    fn new_window(&self) {
-        let started =
-            std::env::current_exe().and_then(|exe| std::process::Command::new(exe).spawn());
-        if let Err(e) = started {
-            self.error("No se pudo abrir otra ventana.", &e.to_string());
-        }
-    }
-
-    // ----- Carpeta -----
-
-    fn has_tree(&self) -> bool {
-        self.tree_visible.get() && self.tree.root().is_some()
-    }
-
-    /// Muestra u oculta el árbol según haya carpeta y preferencia.
-    fn refresh_tree_window(&self) {
-        let show = self.has_tree();
-        // SAFETY: ventanas propias. El foco no se queda en un árbol oculto.
-        unsafe {
-            if !show && GetFocus() == self.tree.hwnd() {
-                let _ = SetFocus(Some(self.doc().editor.hwnd()));
-            }
-            let _ = ShowWindow(self.tree.hwnd(), if show { SW_SHOW } else { SW_HIDE });
-        }
-        self.layout();
-        self.refresh_title();
-    }
-
-    fn show_folder(&self, folder: &Path) -> bool {
-        // Antes de que el árbol cambie de carpeta.
-        self.save_session();
-        if let Err(e) = self.tree.open(folder) {
-            self.error("No se pudo abrir la carpeta.", &describe(folder, &e));
-            return false;
-        }
-        self.tree_visible.set(true);
-        self.refresh_tree_window();
-        self.restore_session(folder);
-        true
-    }
-
-    /// Coloca la ventana, aún oculta, donde estaba y devuelve cómo mostrarla.
-    fn restore_window(&self) -> SHOW_WINDOW_CMD {
-        let saved = read_config(session::path()).and_then(|c| session::window(&config_text(&c)));
-        let Some(window) = saved else {
-            return SW_SHOWDEFAULT;
-        };
-        let [left, top, right, bottom] = window.place;
-        let placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            showCmd: SW_HIDE.0 as u32,
-            rcNormalPosition: RECT {
-                left,
-                top,
-                right,
-                bottom,
-            },
-            ..Default::default()
-        };
-        if right - left >= MIN_WINDOW && bottom - top >= MIN_WINDOW {
-            // SAFETY: ventana propia. Windows la corrige si ese monitor ya no está.
-            let _ = unsafe { SetWindowPlacement(self.hwnd, &placement) };
-        }
-        if window.maximized {
-            SW_SHOWMAXIMIZED
-        } else {
-            SW_SHOWDEFAULT
-        }
-    }
-
-    /// Al salir: ventana y archivos abiertos.
-    fn save_state(&self) {
-        let mut placement = WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: ventana propia y estructura con su tamaño.
-        if unsafe { GetWindowPlacement(self.hwnd, &mut placement) }.is_ok() {
-            let show = placement.showCmd;
-            let minimized = show == SW_SHOWMINIMIZED.0 as u32;
-            let place = placement.rcNormalPosition;
-            let window = session::Window {
-                maximized: show == SW_SHOWMAXIMIZED.0 as u32
-                    || minimized && placement.flags.contains(WPF_RESTORETOMAXIMIZED),
-                place: [place.left, place.top, place.right, place.bottom],
-            };
-            update_state(|json| session::set_window(json, window));
-        }
-        self.save_session();
-    }
-
-    /// Recuerda los archivos abiertos de la carpeta actual.
-    fn save_session(&self) {
-        let Some(folder) = self.tree.root() else {
-            return;
-        };
-        if !self.preferences.borrow().remember {
-            return;
-        }
-        let mut session = Session::default();
-        for doc in self.docs.borrow().iter() {
-            let Some(path) = doc.file.borrow().as_ref().map(|f| f.path.clone()) else {
-                continue;
-            };
-            if Rc::ptr_eq(doc, &self.doc()) {
-                session.active = session.files.len();
-            }
-            let caret = doc.editor.selection().start;
-            session.files.push(OpenFile {
-                path,
-                line: doc.editor.line_of(caret),
-                column: caret - doc.editor.line_start(caret).min(caret),
-            });
-        }
-        update_state(|json| session::update(json, &folder, &session));
-    }
-
-    /// Recupera los archivos que la carpeta tenía abiertos, si aún no hay
-    /// ninguno. Los que faltan se omiten y se avisa sin interrumpir.
-    fn restore_session(&self, folder: &Path) {
-        let blank = self.doc();
-        let empty = self.docs.borrow().len() == 1
-            && blank.file.borrow().is_none()
-            && !blank.modified.get()
-            && blank.editor.is_empty();
-        if !empty || !self.preferences.borrow().remember {
-            return;
-        }
-        let Some(content) = read_config(session::path()) else {
-            return;
-        };
-        let session = session::find(&config_text(&content), folder);
-        let mut active = None;
-        let mut missing = Vec::new();
-        for (index, file) in session.files.iter().enumerate() {
-            let doc = read_file(&file.path)
-                .ok()
-                .and_then(|(d, info)| self.new_doc(&d.text, d.format, Some(info)));
-            let Some(doc) = doc else {
-                let name = file.path.file_name().unwrap_or(file.path.as_os_str());
-                missing.push(name.to_string_lossy().into_owned());
-                continue;
-            };
-            let caret = position_of(&doc.editor.text(), file.line, file.column);
-            doc.editor.select(Selection {
-                start: caret,
-                end: caret,
-            });
-            doc.scroll_to_caret.set(true);
-            if active.is_none() || index <= session.active {
-                active = Some(doc.clone());
-            }
-            if Rc::ptr_eq(&self.doc(), &blank) {
-                self.replace(&blank, doc);
-            } else {
-                self.add(doc);
-            }
-        }
-        if let Some(doc) = active {
-            self.activate(self.index_of(&doc));
-        }
-        if !missing.is_empty() {
-            self.announce_later(&format!("No se pudo recuperar {}", missing.join(", ")));
-        }
-    }
-
-    fn open_folder(&self) {
-        match self.modal(|| dialogs::open_folder(self.hwnd)) {
-            Ok(Some(folder)) => {
-                if self.show_folder(&folder) {
-                    // SAFETY: ventana propia.
-                    let _ = unsafe { SetFocus(Some(self.tree.hwnd())) };
-                    self.announce_later(&format!("Carpeta {} abierta", tree::folder_name(&folder)));
-                }
-            }
-            Ok(None) => {}
-            Err(e) => self.error("No se pudo mostrar el diálogo de carpetas.", &e.message()),
-        }
-    }
-
-    fn no_folder(&self) {
-        let keys = self.shortcuts.borrow().label(command::OPEN_FOLDER);
-        let hint = if keys.is_empty() {
-            String::new()
-        } else {
-            format!(". Abre una con {keys}")
-        };
-        self.announce(&format!("No hay ninguna carpeta abierta{hint}"));
-    }
-
-    /// Órdenes que necesitan una carpeta abierta.
-    fn folder_command(&self, id: u16) {
-        if self.tree.root().is_none() {
-            self.no_folder();
-            return;
-        }
-        match id {
-            command::CLOSE_FOLDER => {
-                self.save_session();
-                self.tree.clear();
-                self.refresh_tree_window();
-                self.announce("Carpeta cerrada");
-            }
-            command::REFRESH_FOLDER => {
-                self.tree.refresh();
-                self.announce("Carpeta actualizada");
-            }
-            command::TOGGLE_TREE => {
-                self.tree_visible.set(!self.tree_visible.get());
-                self.refresh_tree_window();
-                self.announce(if self.tree_visible.get() {
-                    "Carpeta visible"
-                } else {
-                    "Carpeta oculta"
-                });
-            }
-            command::FOCUS_TREE => {
-                self.tree_visible.set(true);
-                self.refresh_tree_window();
-                // SAFETY: ventana propia.
-                let _ = unsafe { SetFocus(Some(self.tree.hwnd())) };
-            }
-            _ => self.quick_open(),
-        }
-    }
-
-    fn open_from_tree(&self) {
-        match self.tree.activate() {
-            Ok(Some(path)) => {
-                if self.load(&path) {
-                    self.focus_editor();
-                }
-            }
-            Ok(None) => {}
-            Err(notice) => self.announce(&notice),
-        }
-    }
-
-    fn focus_editor(&self) {
-        // SAFETY: ventana propia.
-        let _ = unsafe { SetFocus(Some(self.doc().editor.hwnd())) };
-    }
-
-    /// Pasa por el texto, el árbol si está visible y las pestañas.
-    fn cycle_region(&self, forward: bool) {
-        let mut regions = vec![self.doc().editor.hwnd()];
-        if self.has_tree() {
-            regions.push(self.tree.hwnd());
-        }
-        regions.push(self.tabs.hwnd());
-        // SAFETY: ventanas propias.
-        unsafe {
-            let focus = GetFocus();
-            let current = regions.iter().position(|&h| h == focus).unwrap_or(0);
-            let step = if forward { 1 } else { regions.len() - 1 };
-            let _ = SetFocus(Some(regions[(current + step) % regions.len()]));
-        }
-    }
-
-    /// Diálogo para abrir un archivo de la carpeta por su nombre. La carpeta se
-    /// recorre en otro hilo para no detener el teclado.
-    fn quick_open(&self) {
-        let Some(root) = self.tree.root() else {
-            return;
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let (sender, receiver) = channel();
-        let stop = cancelled.clone();
-        let ignored = self.preferences.borrow().ignored.clone();
-        let walker = std::thread::Builder::new().spawn(move || {
-            let _ = sender.send(files::walk(&root, &ignored, &stop));
-        });
-        if let Err(e) = walker {
-            self.error("No se pudo recorrer la carpeta.", &e.to_string());
-            return;
-        }
-        let index: RefCell<Option<(Vec<Found>, bool)>> = RefCell::default();
-        let results: RefCell<Vec<usize>> = RefCell::default();
-        let speak_at: Cell<Option<Instant>> = Cell::default();
-        let chosen: RefCell<Option<PathBuf>> = RefCell::default();
-        let refresh = |form: &Form| {
-            let index = index.borrow();
-            let Some((files, _)) = index.as_ref() else {
-                return;
-            };
-            let query = String::from_utf16_lossy(&form.text(field::FILTER));
-            let found = files::search(files, &query);
-            let labels = found.iter().take(MAX_RESULTS);
-            form.set_list(field::LIST, labels.map(|&i| files[i].label.as_str()));
-            *results.borrow_mut() = found;
-            speak_at.set(Some(Instant::now() + RESULTS_DELAY));
-        };
-        let summary = || {
-            let (index, results) = (index.borrow(), results.borrow());
-            let Some((files, partial)) = index.as_ref() else {
-                return String::new();
-            };
-            let Some(&first) = results.first() else {
-                return "Sin resultados.".into();
-            };
-            let limit = if *partial {
-                " La carpeta es muy grande y faltan archivos."
-            } else {
-                ""
-            };
-            format!(
-                "{}. Primero: {}.{limit}",
-                plural(results.len(), "archivo"),
-                files[first].label
-            )
-        };
-        let on_event = |form: &Form, event| match event {
-            Event::Changed(_) => {
-                refresh(form);
-                false
-            }
-            Event::Tick => {
-                if index.borrow().is_none()
-                    && let Ok(walked) = receiver.try_recv()
-                {
-                    *index.borrow_mut() = Some(walked);
-                    refresh(form);
-                }
-                if speak_at.get().is_some_and(|at| Instant::now() >= at) {
-                    speak_at.set(None);
-                    form.say(&summary());
-                }
-                false
-            }
-            Event::Button(_) => {
-                let (index, results) = (index.borrow(), results.borrow());
-                let Some((files, _)) = index.as_ref() else {
-                    form.say("Todavía se está recorriendo la carpeta.");
-                    return false;
-                };
-                let Some(&i) = form.chosen(field::LIST).and_then(|n| results.get(n)) else {
-                    form.say("Sin resultados.");
-                    return false;
-                };
-                *chosen.borrow_mut() = Some(files[i].path.clone());
-                true
-            }
-        };
-        let shown = self.modal(|| {
-            form::show_with(
-                self.hwnd,
-                "Abrir por nombre",
-                &[
-                    Field::Text("&Nombre del archivo:", field::FILTER, ""),
-                    Field::List("Arc&hivos:", field::LIST),
-                ],
-                &[(field::OPEN, "&Abrir")],
-                "Cancelar",
-                &[],
-                &on_event,
-            )
-        });
-        cancelled.store(true, Ordering::Relaxed);
-        if let Err(e) = shown {
-            self.error("No se pudo mostrar el diálogo.", &e.message());
-        }
-        let path = chosen.take();
-        if let Some(path) = path
-            && self.load(&path)
-        {
-            self.announce_later(&format!("Abierto {}", self.display_name()));
-        }
-    }
-
-    // ----- Atajos -----
-
-    /// Atiende la tecla que sigue al primer paso de un atajo de dos.
-    fn translate_second_step(&self, message: &MSG) -> bool {
-        let Some(table) = self.second_step.get() else {
-            return false;
-        };
-        let modifiers = [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
-        let is_key = matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if !is_key
-            || modifiers
-                .iter()
-                .any(|m| message.wParam.0 == usize::from(m.0))
-        {
-            return false;
-        }
-        self.cancel_second_step(false);
-        // SAFETY: la tabla se destruye después de usarla.
-        let used = unsafe { TranslateAcceleratorW(self.hwnd, table, message) } != 0;
-        let _ = unsafe { DestroyAcceleratorTable(table) };
-        if !used {
-            self.announcer
-                .say("Esa combinación no tiene ninguna acción");
-        }
-        true
-    }
-
-    fn cancel_second_step(&self, destroy: bool) {
-        if let Some(table) = self.second_step.take()
-            && destroy
-        {
-            // SAFETY: tabla creada en `start_second_step` y ya sin uso.
-            let _ = unsafe { DestroyAcceleratorTable(table) };
-        }
-    }
-
-    fn start_second_step(&self, prefix: u16) {
-        self.cancel_second_step(true);
-        let keys = self.shortcuts.borrow().second_step(prefix);
-        // SAFETY: la lista vive durante la llamada.
-        if let Ok(table) = unsafe { CreateAcceleratorTableW(&keys) } {
-            self.second_step.set(Some(table));
-        }
-    }
-
-    /// Vuelve a leer los archivos de configuración que hayan cambiado.
-    fn check_config(&self) {
-        if !self.busy.get() {
-            self.check_preferences();
-            self.check_shortcuts();
-        }
-    }
-
-    fn check_preferences(&self) {
-        let content = read_config(preferences::path());
-        if *self.preferences_file.borrow() == content {
-            return;
-        }
-        let (preferences, problems) = match &content {
-            None => (Preferences::default(), Vec::new()),
-            Some(content) => Preferences::parse(&config_text(content)),
-        };
-        *self.preferences_file.borrow_mut() = content;
-        self.use_preferences(preferences);
-        if !problems.is_empty() {
-            let label = "Se usan los valores por defecto. &Errores:";
-            self.show_list("Errores en las preferencias", label, &problems, &[]);
-        }
-    }
-
-    fn use_preferences(&self, preferences: Preferences) {
-        if *self.preferences.borrow() == preferences {
-            return;
-        }
-        let before = self.preferences.replace(preferences.clone());
-        for doc in self.docs.borrow().iter() {
-            apply_look(&doc.editor, &preferences, Some(&before));
-        }
-        self.layout();
-        // Cambiar la letra no debe volver a colorear todo.
-        if (before.theme, before.color) != (preferences.theme, preferences.color) {
-            self.color_enabled.set(wants_color(&preferences));
-            self.recolor_all();
-        }
-    }
-
-    /// Cambia las preferencias, las aplica y las guarda.
-    fn change_preferences(&self, change: impl FnOnce(&mut Preferences)) {
-        let mut preferences = self.preferences.borrow().clone();
-        change(&mut preferences);
-        self.use_preferences(preferences.clone());
-        let save = || -> std::result::Result<(), String> {
-            let path = preferences::path().ok_or("No se encontró la carpeta de configuración.")?;
-            let current = read_config(Some(path.clone()));
-            let json = preferences.to_json(current.as_deref().map(config_text).as_deref())?;
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder).map_err(|e| describe(folder, &e))?;
-            }
-            storage::save(&path, json.as_bytes()).map_err(|e| describe(&path, &e))?;
-            // Lo que se acaba de escribir ya está aplicado.
-            *self.preferences_file.borrow_mut() = Some(json.into_bytes());
-            Ok(())
-        };
-        if let Err(reason) = save() {
-            self.error(
-                "El cambio se aplicó, pero no se pudo guardar para la próxima vez.",
-                &reason,
-            );
-        }
-    }
-
-    fn show_preferences(&self) {
-        let now = self.preferences.borrow().clone();
-        let mut fonts = editor::fixed_fonts();
-        if !fonts.contains(&now.font) {
-            fonts.insert(0, now.font.clone());
-        }
-        let font = fonts.iter().position(|f| *f == now.font).unwrap_or(0);
-        let (themes, theme) = choices(THEMES, &now.theme);
-        let (colors, color) = choices(COLORS, &now.color);
-        let (sides, side) = choices(TREE_SIDES, &now.tree_on_right);
-        let edit_file = Cell::new(false);
-        let chosen: RefCell<Option<Preferences>> = RefCell::default();
-        let on_button = |form: &Form, button| {
-            if button == field::EDIT_FILE {
-                edit_file.set(true);
-                return true;
-            }
-            let number = |id, range: std::ops::RangeInclusive<u32>| {
-                let text = String::from_utf16_lossy(&form.text(id));
-                let value = text.trim().parse::<u32>().ok();
-                value.filter(|n| range.contains(n))
-            };
-            let Some(font_size) = number(field::FONT_SIZE, FONT_SIZES) else {
-                form.reject(field::FONT_SIZE, "El tamaño debe ser un número de 6 a 72.");
-                return false;
-            };
-            let Some(tab_width) = number(field::TAB_WIDTH, TAB_WIDTHS) else {
-                let reason = "El ancho del tabulador debe ser un número de 1 a 16.";
-                form.reject(field::TAB_WIDTH, reason);
-                return false;
-            };
-            let ignored = String::from_utf16_lossy(&form.text(field::IGNORED));
-            let names = ignored.split(',').map(str::trim).filter(|n| !n.is_empty());
-            *chosen.borrow_mut() = Some(Preferences {
-                font: fonts[form.choice(field::FONT)].clone(),
-                font_size,
-                tab_width,
-                spaces: form.is_checked(field::SPACES),
-                wrap: form.is_checked(field::WRAP),
-                theme: THEMES[form.choice(field::THEME)].0,
-                color: COLORS[form.choice(field::COLOR)].0,
-                tree_on_right: TREE_SIDES[form.choice(field::TREE_SIDE)].0,
-                remember: form.is_checked(field::REMEMBER),
-                ignored: names.map(str::to_owned).collect(),
-            });
-            true
-        };
-        let (size, tab) = (now.font_size.to_string(), now.tab_width.to_string());
-        let ignored = now.ignored.join(", ");
-        self.show_form(
-            "Preferencias",
-            &[
-                Field::Choice("&Letra:", field::FONT, &fonts, font),
-                Field::Text("&Tamaño, de 6 a 72:", field::FONT_SIZE, &size),
-                Field::Text("&Ancho del tabulador:", field::TAB_WIDTH, &tab),
-                Field::Choice("T&ema:", field::THEME, &themes, theme),
-                Field::Choice("Colo&r de sintaxis:", field::COLOR, &colors, color),
-                Field::Choice("Árbol de la car&peta:", field::TREE_SIDE, &sides, side),
-                Field::Text("Carpetas &ignoradas:", field::IGNORED, &ignored),
-                Field::Check(
-                    "Aj&ustar las líneas al ancho de la ventana",
-                    field::WRAP,
-                    now.wrap,
-                ),
-                Field::Check(
-                    "Sangrar con espacios los archivos que aún no tienen &sangría",
-                    field::SPACES,
-                    now.spaces,
-                ),
-                Field::Check(
-                    "Recordar los archi&vos abiertos de cada carpeta",
-                    field::REMEMBER,
-                    now.remember,
-                ),
-            ],
-            &[
-                (field::SAVE, "&Guardar"),
-                (field::EDIT_FILE, "Editar el &JSON"),
-            ],
-            &on_button,
-        );
-        if edit_file.get() {
-            // Garantiza que el archivo exista y esté completo.
-            self.change_preferences(|_| {});
-            if let Some(path) = preferences::path() {
-                self.load(&path);
-            }
-        }
-        let chosen = chosen.take();
-        if let Some(preferences) = chosen {
-            self.change_preferences(|p| *p = preferences);
-            self.announce_later("Preferencias guardadas");
-        }
-    }
-
-    fn zoom(&self, id: u16) {
-        let now = self.preferences.borrow().font_size;
-        let size = match id {
-            command::ZOOM_IN => now + 1,
-            command::ZOOM_OUT => now - 1,
-            _ => DEFAULT_FONT_SIZE,
-        };
-        if FONT_SIZES.contains(&size) {
-            self.change_preferences(|p| p.font_size = size);
-            self.announce(&format!("Letra de {size} puntos"));
-        } else {
-            self.announce("No se puede cambiar más el tamaño");
-        }
-    }
-
-    fn choose_language(&self) {
-        let names: Vec<String> = LANGUAGES.iter().map(|l| l.0.to_owned()).collect();
-        let Some(index) = self.pick("Elegir lenguaje", "&Lenguajes:", &names) else {
-            return;
-        };
-        let (label, extension) = LANGUAGES[index];
-        let doc = self.doc();
-        *doc.chosen_language.borrow_mut() = Some(format!("x.{extension}"));
-        doc.color_reset.set(true);
-        doc.painted.set(false);
-        self.next_revision();
-        if self.color_enabled.get() {
-            self.request_highlight();
-        }
-        self.announce_later(&format!("Lenguaje {label}"));
-    }
-
-    fn toggle_read_only(&self) {
-        let doc = self.doc();
-        if doc.file.borrow().as_ref().is_some_and(|f| f.read_only) {
-            self.announce("Windows no permite modificar este archivo");
-            return;
-        }
-        doc.locked.set(!doc.locked.get());
-        doc.editor.set_read_only(doc.locked.get());
-        self.refresh_title();
-        self.refresh_status();
-        self.announce(if doc.locked.get() {
-            "Solo lectura activado"
-        } else {
-            "Solo lectura desactivado"
-        });
-    }
-
-    fn request_config_check(&self) {
-        // SAFETY: ventana propia.
-        let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CHECK_CONFIG, WPARAM(0), LPARAM(0)) };
-    }
-
-    /// Vuelve a leer el archivo de atajos si su contenido cambió.
-    fn check_shortcuts(&self) {
-        let content = read_config(shortcuts::path());
-        if *self.shortcuts_file.borrow() == content {
-            return;
-        }
-        let (shortcuts, problems) = match &content {
-            None => (Shortcuts::default(), Vec::new()),
-            Some(content) => Shortcuts::parse(&config_text(content)),
-        };
-        *self.shortcuts_file.borrow_mut() = content;
-        if let Err(e) = self.use_shortcuts(shortcuts) {
-            self.error("No se pudieron aplicar los atajos.", &e.message());
-        } else if !problems.is_empty() {
-            let label = "Se usan los valores por defecto que estén libres. &Errores:";
-            self.show_list("Errores en los atajos", label, &problems, &[]);
-        }
-    }
-
-    fn use_shortcuts(&self, shortcuts: Shortcuts) -> Result<()> {
-        // SAFETY: el menú y la tabla antiguos se destruyen cuando la ventana
-        // ya usa los nuevos.
-        unsafe {
-            let menu = build_menu(&shortcuts)?;
-            let accelerators = CreateAcceleratorTableW(&shortcuts.accelerators())?;
-            SetMenu(self.hwnd, Some(menu))?;
-            let _ = DestroyMenu(self.menu.replace(menu));
-            let _ = DestroyAcceleratorTable(self.accelerators.replace(accelerators));
-        }
-        *self.shortcuts.borrow_mut() = shortcuts;
-        Ok(())
-    }
-
-    fn show_shortcuts(&self) {
-        let list = {
-            let shortcuts = self.shortcuts.borrow();
-            ACTIONS
-                .iter()
-                .map(|a| (shortcuts.label(a.command), a.title))
-                .filter(|(keys, _)| !keys.is_empty())
-                .map(|(keys, title)| format!("{keys}: {title}"))
-                .chain(FIXED_KEYS.lines().map(str::to_owned))
-                .collect::<Vec<_>>()
-        };
-        let customize = [(field::CUSTOMIZE, "&Personalizar")];
-        if self.show_list("Atajos de teclado", "&Atajos:", &list, &customize) {
-            self.edit_shortcuts();
-        }
-    }
-
-    /// Elige un elemento de una lista. Devuelve su posición.
-    fn pick(&self, title: &str, label: &str, items: &[String]) -> Option<usize> {
-        let filled = Cell::new(false);
-        let chosen = Cell::new(None);
-        let on_event = |form: &Form, event| match event {
-            Event::Tick if !filled.replace(true) => {
-                form.set_list(field::LIST, items.iter().map(String::as_str));
-                false
-            }
-            Event::Button(_) => {
-                chosen.set(form.chosen(field::LIST));
-                true
-            }
-            _ => false,
-        };
-        let shown = self.modal(|| {
-            let fields = [Field::List(label, field::LIST)];
-            let buttons = [(field::OPEN, "&Elegir")];
-            form::show_with(
-                self.hwnd,
-                title,
-                &fields,
-                &buttons,
-                "Cancelar",
-                &[],
-                &on_event,
-            )
-        });
-        if let Err(e) = shown {
-            self.error("No se pudo mostrar la lista.", &e.message());
-        }
-        chosen.get()
-    }
-
-    /// Muestra textos en una lista que se recorre con las flechas, porque un
-    /// aviso largo no se puede leer por partes. Devuelve si se pulsó un botón
-    /// distinto de Cerrar.
-    fn show_list(
-        &self,
-        title: &str,
-        label: &str,
-        items: &[String],
-        buttons: &[(u16, &str)],
-    ) -> bool {
-        let filled = Cell::new(false);
-        let pressed = Cell::new(false);
-        let on_event = |form: &Form, event| match event {
-            Event::Tick if !filled.replace(true) => {
-                form.set_list(field::LIST, items.iter().map(String::as_str));
-                false
-            }
-            Event::Button(_) => {
-                pressed.set(true);
-                true
-            }
-            _ => false,
-        };
-        let shown = self.modal(|| {
-            let fields = [Field::List(label, field::LIST)];
-            form::show_with(self.hwnd, title, &fields, buttons, "Cerrar", &[], &on_event)
-        });
-        if let Err(e) = shown {
-            self.error("No se pudo mostrar la lista.", &e.message());
-        }
-        pressed.get()
-    }
-
-    /// Abre el archivo de atajos; si no existe, lo crea con los
-    /// atajos en uso.
-    fn edit_shortcuts(&self) {
-        let prepare = || -> std::io::Result<PathBuf> {
-            let path = shortcuts::path().ok_or(std::io::ErrorKind::NotFound)?;
-            if let Some(folder) = path.parent() {
-                std::fs::create_dir_all(folder)?;
-            }
-            match std::fs::File::create_new(&path) {
-                Ok(mut file) => {
-                    let json = self.shortcuts.borrow().to_json();
-                    std::io::Write::write_all(&mut file, json.as_bytes())?;
-                }
-                // Nunca se sobrescribe lo que la persona ya tenga.
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(e),
-            }
-            Ok(path)
-        };
-        match prepare() {
-            Ok(path) => {
-                self.load(&path);
-            }
-            Err(e) => self.error("No se pudo abrir el archivo de atajos.", &e.to_string()),
-        }
-    }
-
-    // ----- Coloreado -----
-
-    fn request_highlight(&self) {
-        self.kill_timer(TIMER_HIGHLIGHT);
-        let Some(file_name) = self.doc().language_name() else {
-            return;
-        };
-        if !self.color_enabled.get() || self.doc().editor.len() > MAX_COLORED_UNITS {
-            // El control conserva colores que el motor ya no conoce.
-            self.doc().color_reset.set(true);
-            *self.doc().language.borrow_mut() = "sin resaltado".into();
-            self.set_timer(TIMER_STATUS, STATUS_DELAY_MS);
-            return;
-        }
-        if self.worker.get().is_none() {
-            let target = self.hwnd.0 as usize;
-            let notify = move || {
-                // SAFETY: si la ventana ya no existe, la llamada solo falla.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(target as *mut _)),
-                        WM_BATCHES,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            };
-            if let Ok(worker) = Worker::spawn(notify) {
-                let _ = self.worker.set(worker);
-            }
-        }
-        if let Some(worker) = self.worker.get() {
-            worker.submit(Job {
-                revision: self.revision.get(),
-                text: self.doc().editor.text(),
-                file_name,
-                reset: self.doc().color_reset.replace(false),
-                ack: self.ack.get(),
-                // SAFETY: consulta sin efectos.
-                background: colors_of(&self.preferences.borrow())
-                    .map_or_else(|| unsafe { GetSysColor(COLOR_WINDOW) }, |c| c.1),
-            });
-        }
-    }
-
-    fn receive_batches(&self) {
-        let Some(worker) = self.worker.get() else {
-            return;
-        };
-        let revision = self.revision.get();
-        let fresh = worker
-            .take_batches()
-            .into_iter()
-            .filter(|b| b.revision == revision);
-        self.painting.borrow_mut().0.extend(fresh);
-        self.set_timer(TIMER_PAINT, USER_TIMER_MINIMUM);
-    }
-
-    /// Aplica color durante un instante y cede el turno al teclado. WM_TIMER
-    /// tiene menos prioridad que las pulsaciones pendientes.
-    fn paint_slice(&self) {
-        let mut painting = self.painting.borrow_mut();
-        let (batches, applied) = &mut *painting;
-        if batches.is_empty() || !self.color_enabled.get() {
-            batches.clear();
-            *applied = 0;
-            self.kill_timer(TIMER_PAINT);
-            return;
-        }
-        let doc = self.doc();
-        let Ok(painter) = doc.editor.paint() else {
-            return;
-        };
-        let deadline = Instant::now() + PAINT_SLICE;
-        let mut finished = 0;
-        let mut language = None;
-        'batches: for batch in batches.iter() {
-            if *applied == 0 {
-                let _ = painter.reset(batch.start, batch.end);
-            }
-            for (i, span) in batch.spans.iter().enumerate().skip(*applied) {
-                let _ = painter.span(span);
-                *applied = i + 1;
-                if Instant::now() >= deadline {
-                    break;
-                }
-            }
-            if *applied < batch.spans.len() {
-                break 'batches;
-            }
-            *applied = 0;
-            finished += 1;
-            self.ack.set(Ack {
-                revision: batch.revision,
-                next_line: batch.next_line,
-                done: batch.done,
-            });
-            language = Some(batch.language.clone());
-            if Instant::now() >= deadline {
-                break;
-            }
-        }
-        drop(painter);
-        batches.drain(..finished);
-        drop(painting);
-        if let Some(language) = language
-            && *self.doc().language.borrow() != language
-        {
-            *self.doc().language.borrow_mut() = language;
-            self.set_timer(TIMER_STATUS, STATUS_DELAY_MS);
-        }
-    }
-
-    fn remove_colors(&self) {
-        self.painting.take();
-        self.doc().color_reset.set(true);
-        let doc = self.doc();
-        if let Ok(painter) = doc.editor.paint() {
-            let _ = painter.reset(0, self.doc().editor.len());
-        }
-    }
-
-    /// Vuelve a colorear cuando los controles han perdido sus colores.
-    fn recolor_all(&self) {
-        self.painting.take();
-        for doc in self.docs.borrow().iter() {
-            doc.color_reset.set(true);
-        }
-        self.refresh_colors();
-    }
-
-    fn refresh_colors(&self) {
-        self.next_revision();
-        self.docs.borrow().iter().for_each(|d| d.painted.set(false));
-        if self.color_enabled.get() {
-            self.request_highlight();
-        } else {
-            self.remove_colors();
-            self.request_highlight();
-        }
-    }
-
     // ----- Mensajes -----
 
     fn command(&self, id: u16) {
@@ -2605,6 +812,15 @@ impl App {
             command::SCROLL_UP => self.doc().editor.scroll_lines(-1),
             command::SCROLL_DOWN => self.doc().editor.scroll_lines(1),
             command::GO_TO_LINE => self.show_go_to_line(),
+            command::SYMBOLS => self.show_symbols(),
+            command::DEFINITION => self.look_up(Search::Definitions),
+            command::REFERENCES => self.look_up(Search::References),
+            command::BACK | command::FORWARD => self.travel(id == command::BACK),
+            command::NEXT_SYMBOL | command::PREVIOUS_SYMBOL => {
+                self.next_symbol(id == command::NEXT_SYMBOL);
+            }
+            command::CONTEXT => self.say_context(),
+            command::BLOCK => self.go_to_block_edge(),
             command::MOVE_UP..=command::OUTDENT => self.edit_lines(id),
             command::CUT => self.doc().editor.cut(),
             command::COPY => self.doc().editor.copy(),
@@ -2749,6 +965,11 @@ impl App {
                     self.kill_timer(TIMER_ANNOUNCE);
                     self.announcer.say(&self.pending_announcement.take());
                 }
+                TIMER_LOOKUP => {
+                    self.kill_timer(TIMER_LOOKUP);
+                    self.receive_lookup();
+                }
+                TIMER_CONFIG => self.check_config(),
                 TIMER_STATUS => {
                     self.kill_timer(TIMER_STATUS);
                     self.refresh_status();
@@ -2756,7 +977,10 @@ impl App {
                 _ => return None,
             },
             WM_BATCHES => self.receive_batches(),
+            WM_LOOKUP => self.receive_lookup(),
             WM_CHECK_CONFIG => self.check_config(),
+            #[cfg(debug_assertions)]
+            WM_TEST_FAILURE => panic!("fallo provocado por una prueba"),
             WM_ACTIVATE => {
                 // Al volver a la ventana, por si se cambiaron los atajos fuera.
                 if wparam.0 as u32 & 0xFFFF != WA_INACTIVE {
@@ -2817,7 +1041,7 @@ impl App {
             // Al apagar el equipo no se pierden cambios sin preguntar.
             WM_QUERYENDSESSION => {
                 return Some(LRESULT(isize::from(
-                    !self.docs.borrow().iter().any(|d| d.modified.get()),
+                    !self.docs.borrow().iter().any(|d| d.differs_from_saved()),
                 )));
             }
             WM_ENDSESSION => {
@@ -2835,8 +1059,20 @@ impl App {
     }
 }
 
+/// Tamaño en bytes, o cero si no se puede saber: ya fallará al abrirlo.
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
 /// Texto e identidad de un archivo, o qué decir si no se puede abrir.
 fn read_file(path: &Path) -> std::result::Result<(Decoded, FileInfo), (&'static str, String)> {
+    if file_size(path) > MAX_FILE_BYTES {
+        let limit = MAX_FILE_BYTES / (1024 * 1024);
+        return Err((
+            "El archivo es demasiado grande.",
+            format!("{}\nEl máximo es {limit} MB.", path.display()),
+        ));
+    }
     let bytes =
         std::fs::read(path).map_err(|e| ("No se pudo abrir el archivo.", describe(path, &e)))?;
     let decoded = document::decode(&bytes).map_err(|reason| {
@@ -2876,25 +1112,37 @@ fn position_of(text: &[u16], line: usize, column: usize) -> usize {
     text.len()
 }
 
-/// Cambia sesiones.json. Si no se puede escribir no se avisa: no se pierde
-/// trabajo.
+/// Cambia sesiones.json, sin mezclarse con otra ventana. Si no se puede leer
+/// ni escribir se deja como está y no se avisa: no se pierde trabajo.
 fn update_state(change: impl FnOnce(&str) -> String) {
     let Some(path) = session::path() else {
         return;
     };
-    let old = read_config(Some(path.clone())).map_or(String::new(), |c| config_text(&c));
-    let json = change(&old);
-    if json == old {
-        return;
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = storage::save(&path, json.as_bytes());
+    let _ = storage::with_lock(&path.with_extension("lock"), STATE_WAIT, || {
+        let old = read_config(Some(path.clone()))?;
+        let old = old.map_or(String::new(), |c| config_text(&c));
+        let json = change(&old);
+        if json == old {
+            return Ok(());
+        }
+        storage::save(&path, json.as_bytes())
+    });
 }
 
-fn read_config(path: Option<PathBuf>) -> Option<Vec<u8>> {
-    std::fs::read(path?).ok()
+/// `None` si el archivo no existe. Un error significa que existe y no se pudo
+/// leer: no se debe sustituir ni tratar como vacío.
+fn read_config(path: Option<PathBuf>) -> io::Result<Option<Vec<u8>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn config_text(content: &[u8]) -> String {

@@ -217,3 +217,33 @@ El 28 de diciembre de 2026 se revisaron con AxeWindowsCLI 2.4.2, que usa el mism
 Las reglas automáticas no sustituyen la prueba con NVDA. No se revisaron los menús desplegados ni los diálogos de Windows para abrir y guardar. Tampoco se ha probado con ampliación de pantalla al 150 y 200 por ciento ni con línea braille.
 
 La revisión se repite con la prueba check_accessibility_rules, que explica en su comentario cómo ejecutarse.
+
+## Navegación de código
+
+Usa tree-sitter, sin servidores de lenguaje, como pide la especificación. Dentro del archivo respeta el alcance de variables y parámetros. Para lo demás busca por nombre en la carpeta, en cuatro hilos, cada vez que se pide. No guarda un índice: así no gasta memoria ni queda anticuado. Solo analiza los archivos que contienen el nombre y omite los de más de 2 MiB.
+
+Necesita compilar gramáticas en C. JavaScript y JSX usan la gramática de TSX, que los incluye. Para añadir un lenguaje hay que dar su gramática y una función que reconozca sus símbolos en src/symbols.rs.
+
+Medido el 28 de diciembre de 2026 con tres proyectos reales de 456 a 737 archivos: la búsqueda tarda entre 13 y 40 ms de mediana y menos de medio segundo en el peor caso. Entre el 60 y el 70 por ciento de los nombres probados tenía una definición única. Casi todos los demás sin definición eran de bibliotecas.
+
+El ejecutable pasó de 4,1 a 12,7 MB por las gramáticas. El arranque y la memoria en vacío no cambiaron.
+
+## Correcciones tras la revisión del código
+
+El 28 de diciembre de 2026 se revisó todo el código con las guías de Beautiful Rust.
+
+Un archivo de configuración que existe y no se puede leer ya no se trata como inexistente. Se conserva lo que está en uso, se avisa una vez, se reintenta cada segundo y no se escribe encima.
+
+Las ventanas escriben sesiones.json por turnos, con el archivo sesiones.lock. Windows lo libera aunque una ventana se cierre de golpe.
+
+Al guardar y al salir se compara el texto real con lo guardado, sin depender de los avisos del control.
+
+Un error interno en el hilo de la ventana guarda copias de los cambios y lo explica antes de cerrar. Es el único caso en que se escribe texto en el perfil de la persona.
+
+La búsqueda de código siempre termina con una respuesta. Si acaba con un diálogo abierto, espera a que se cierre. También dice cuántos archivos no se pudieron revisar.
+
+Al recuperar una carpeta se omiten los archivos de 20 MB o más, con el mismo aviso que los que faltan.
+
+La ventana principal se dividió en módulos dentro de src/app, sin cambiar el código que contienen.
+
+bincode 1.3.3 y yaml-rust 0.4.5 ya no tienen mantenimiento. Llegan a través de syntect, no tienen vulnerabilidades conocidas y solo leen datos incluidos en el propio programa, así que se aceptan. GitHub revisa los avisos de seguridad cada semana.
