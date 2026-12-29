@@ -499,6 +499,12 @@ impl App {
             let (own, other) = (GetCurrentThreadId(), GetWindowThreadProcessId(target, None));
             AttachThreadInput(own, other, true).unwrap();
             SetKeyboardState(&state).unwrap();
+            // Como un teclado: antes llega la tecla Ctrl o Mayús. Sin ella,
+            // Windows Server no aplica el estado a la primera combinación.
+            for modifier in modifiers.iter().filter(|m| **m != VK_MENU) {
+                let modifier = WPARAM(modifier.0.into());
+                PostMessageW(Some(target), WM_KEYDOWN, modifier, LPARAM(1)).unwrap();
+            }
             PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
             self.wait_for("efecto del atajo", || done().then_some(()));
             SetKeyboardState(&[0; 256]).unwrap();
@@ -1322,13 +1328,8 @@ fn control_and_arrows_scroll_without_moving_the_caret() {
     let file = TempFile::new("largo.txt", &b"x\n".repeat(300));
     let app = App::start(Some(&file.0));
     let top = || unsafe { SendMessageW(app.editor(), 0x00CE, None, None) }.0;
-    // Al recibir el foco, Windows olvida las teclas que estaban pulsadas.
-    app.wait_focus(app.editor());
     assert_eq!(top(), 0);
-    app.chord(app.editor(), &[VK_CONTROL], VK_DOWN, || {
-        println!("primera fila: {}", top());
-        top() == 1
-    });
+    app.chord(app.editor(), &[VK_CONTROL], VK_DOWN, || top() == 1);
     assert_eq!(app.selected(), (0, 0));
 }
 
