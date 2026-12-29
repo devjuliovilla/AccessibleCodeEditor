@@ -9,6 +9,7 @@ pub mod files;
 pub mod form;
 pub mod highlight;
 pub mod lines;
+pub mod preferences;
 pub mod search;
 pub mod shortcuts;
 pub mod storage;

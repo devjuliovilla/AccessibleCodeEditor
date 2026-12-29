@@ -3,9 +3,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Carpetas que no se recorren al buscar: suelen tener miles de archivos
-/// generados. En el árbol sí aparecen.
-const IGNORED: &[&str] = &[".git", ".vs", "node_modules", "bin", "obj", "target"];
 /// Límite para no agotar la memoria si se abre, por ejemplo, un disco entero.
 const MAX_FILES: usize = 100_000;
 
@@ -71,9 +68,11 @@ impl Found {
     }
 }
 
-/// Todos los archivos, sin seguir vínculos. Indica también si se llegó al
+/// Todos los archivos, sin seguir vínculos ni entrar en las carpetas ignoradas,
+/// que suelen tener miles de archivos generados. Indica también si se llegó al
 /// límite y faltan archivos.
-pub fn walk(root: &Path, cancelled: &AtomicBool) -> (Vec<Found>, bool) {
+pub fn walk(root: &Path, ignored: &[String], cancelled: &AtomicBool) -> (Vec<Found>, bool) {
+    let ignored: Vec<String> = ignored.iter().map(|n| n.to_lowercase()).collect();
     let mut found = Vec::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(folder) = pending.pop() {
@@ -87,7 +86,7 @@ pub fn walk(root: &Path, cancelled: &AtomicBool) -> (Vec<Found>, bool) {
             }
             if entry.is_dir {
                 let name = entry.name.to_lowercase();
-                if !IGNORED.contains(&name.as_str()) {
+                if !ignored.contains(&name) {
                     pending.push(entry.path);
                 }
             } else if found.len() == MAX_FILES {
@@ -186,6 +185,7 @@ mod tests {
             "Bin\\no",
         ];
         let folder = Folder::new("recorrer", &files);
+        let ignored = [".git", "bin", "target"].map(str::to_owned);
         // Una unión que apunta a su propia carpeta sería un ciclo.
         let made = std::process::Command::new("cmd")
             .args(["/c", "mklink", "/J"])
@@ -194,7 +194,7 @@ mod tests {
             .output()
             .unwrap();
         assert!(made.status.success());
-        let (found, partial) = walk(&folder.0, &AtomicBool::new(false));
+        let (found, partial) = walk(&folder.0, &ignored, &AtomicBool::new(false));
         let labels: Vec<_> = found.iter().map(|f| f.label.as_str()).collect();
         assert_eq!(labels, ["dos.rs, src", "uno.rs"]);
         assert!(!partial);
@@ -202,7 +202,7 @@ mod tests {
         let cycle = entries.iter().find(|e| e.name == "ciclo").unwrap();
         assert!(cycle.is_link && cycle.is_dir);
         fs::remove_dir(folder.0.join("ciclo")).unwrap();
-        assert!(walk(&folder.0, &AtomicBool::new(true)).1);
+        assert!(walk(&folder.0, &ignored, &AtomicBool::new(true)).1);
     }
 
     #[test]

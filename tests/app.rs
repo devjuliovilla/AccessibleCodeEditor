@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -26,8 +27,8 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU, VK_O,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB,
+    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU,
+    VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -44,13 +45,15 @@ struct App {
     process: PROCESS_INFORMATION,
     desktop: HDESK,
     window: Cell<HWND>,
+    /// Carpeta de configuración propia, que se borra al terminar.
+    config: Option<PathBuf>,
 }
 
 impl App {
     /// Abre varios archivos, cada uno en su pestaña.
     fn start_many(files: &[&TempFile]) -> Self {
         let paths: Vec<&Path> = files.iter().map(|f| f.0.as_path()).collect();
-        let app = Self::launch_with(&paths, &std::env::temp_dir().join("ace-sin-configuracion"));
+        let app = Self::launch_alone(&paths);
         app.wait_window();
         app
     }
@@ -137,11 +140,20 @@ impl App {
     }
 
     fn launch(path: Option<&Path>) -> Self {
-        // Una carpeta que no existe: atajos por defecto, nunca los reales.
-        Self::launch_with(
-            path.as_slice(),
-            &std::env::temp_dir().join("ace-sin-configuracion"),
-        )
+        Self::launch_alone(path.as_slice())
+    }
+
+    /// Con una carpeta de configuración nueva: nunca la real ni la de otra prueba.
+    fn launch_alone(paths: &[&Path]) -> Self {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        let config = std::env::temp_dir().join(format!(
+            "ace-config-{}-{}",
+            std::process::id(),
+            COUNT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut app = Self::launch_with(paths, &config);
+        app.config = Some(config);
+        app
     }
 
     fn launch_with(paths: &[&Path], config: &Path) -> Self {
@@ -200,6 +212,7 @@ impl App {
             process,
             desktop,
             window: Cell::default(),
+            config: None,
         }
     }
 
@@ -506,7 +519,11 @@ impl Drop for App {
         unsafe {
             let _ = TerminateProcess(self.process.hProcess, 1);
             let _ = CloseHandle(self.process.hProcess);
+            WaitForSingleObject(self.process.hProcess, 5000);
             let _ = CloseHandle(self.process.hThread);
+        }
+        if let Some(config) = &self.config {
+            let _ = fs::remove_dir_all(config);
         }
     }
 }
@@ -1328,6 +1345,144 @@ fn shortcuts_can_be_changed_in_a_file() {
     drop(app);
     fs::remove_file(&file).unwrap();
     fs::remove_dir(&folder).unwrap();
+}
+
+#[test]
+fn preferences_are_applied_saved_and_remembered() {
+    let folder = TempFolder::new("preferencias", &["proyecto\\a.txt"]);
+    let config = folder.0.join("config");
+    let project = folder.0.join("proyecto");
+    let app = App::launch_with(&[&project], &config);
+    app.wait_window();
+    let left = |window: HWND| {
+        let mut place = Default::default();
+        unsafe { GetWindowRect(window, &mut place) }.unwrap();
+        place.left
+    };
+    assert!(left(app.tree()) > left(app.editor()), "árbol a la derecha");
+
+    app.command(command::PREFERENCES);
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let item = |id: u16| unsafe { GetDlgItem(Some(app.dialog()), id.into()) }.unwrap();
+    for (id, name) in [
+        (field::FONT, "Letra:"),
+        (field::FONT_SIZE, "Tamaño, de 6 a 72:"),
+        (field::TAB_WIDTH, "Ancho del tabulador:"),
+        (field::THEME, "Tema:"),
+        (field::COLOR, "Color de sintaxis:"),
+        (field::TREE_SIDE, "Árbol de la carpeta:"),
+        (field::IGNORED, "Carpetas ignoradas:"),
+        (field::WRAP, "Ajustar las líneas al ancho de la ventana"),
+    ] {
+        let element = unsafe { automation.ElementFromHandle(item(id)) }.unwrap();
+        assert_eq!(string(&unsafe { element.CurrentName() }.unwrap()), name);
+    }
+    // Un valor imposible no cierra el diálogo y lleva al campo.
+    app.fill(field::FONT_SIZE, "500");
+    app.press(field::SAVE);
+    app.wait_focus(item(field::FONT_SIZE));
+    assert!(!config.exists(), "no se guarda nada incorrecto");
+    app.fill(field::FONT_SIZE, "20");
+    app.fill(field::TAB_WIDTH, "2");
+    unsafe {
+        SendMessageW(item(field::TREE_SIDE), CB_SETCURSEL, Some(WPARAM(1)), None);
+        SendMessageW(item(field::SPACES), BM_CLICK, None, None);
+    }
+    app.press(field::SAVE);
+    app.wait_no_dialog();
+    app.wait_for("árbol a la izquierda", || {
+        (left(app.tree()) < left(app.editor())).then_some(())
+    });
+    // Tab usa espacios hasta la siguiente columna.
+    app.type_text("a");
+    app.key(app.editor(), VK_TAB);
+    app.wait_text("a ");
+    app.command(command::ZOOM_IN);
+    let file = config.join("preferencias.json");
+    app.wait_for("preferencias guardadas", || {
+        let json = fs::read_to_string(&file).ok()?;
+        (json.contains("\"puntos\": 21") && json.contains("izquierda")).then_some(())
+    });
+    drop(app);
+
+    let again = App::launch_with(&[&project], &config);
+    again.wait_window();
+    assert!(left(again.tree()) < left(again.editor()), "se recuerda");
+}
+
+#[test]
+fn changing_the_font_keeps_colors_and_undo() {
+    let file = TempFile::new("letra.cs", b"class A { }\n");
+    let app = App::start(Some(&file.0));
+    app.enable_color();
+    let colored = || {
+        app.wait_for("color", || {
+            (app.color_at(0) != tomAutoColor.0).then_some(())
+        });
+    };
+    colored();
+    app.type_text("class ");
+    app.command(command::ZOOM_IN);
+    app.command(command::WRAP);
+    colored();
+    app.command(command::UNDO);
+    app.wait_text("class A { }\r");
+    app.wait_title("letra.cs");
+}
+
+#[test]
+fn language_and_read_only_can_be_chosen() {
+    let file = TempFile::new("elegir.txt", b"class A { }\n");
+    let app = App::start(Some(&file.0));
+    app.enable_color();
+    app.command(command::LANGUAGE);
+    app.dialog();
+    let position = app.wait_for("lenguajes", || {
+        app.list_items().iter().position(|l| l == "C#")
+    });
+    let list = unsafe { GetDlgItem(Some(app.dialog()), field::LIST.into()) }.unwrap();
+    unsafe { SendMessageW(list, LB_SETCURSEL, Some(WPARAM(position)), None) };
+    app.press(field::OPEN);
+    app.wait_no_dialog();
+    app.wait_for("color de C#", || {
+        (app.color_at(0) != tomAutoColor.0).then_some(())
+    });
+    app.command(command::READ_ONLY);
+    app.wait_title("elegir.txt, solo lectura");
+    app.type_text("x");
+    app.command(command::READ_ONLY);
+    app.wait_title("elegir.txt");
+    app.type_text("y");
+    app.wait_text("yclass A { }\r");
+    // Recargar conserva el lenguaje elegido.
+    fs::write(&file.0, b"class B { }\n").unwrap();
+    app.command(command::SAVE);
+    app.answer(FIRST);
+    app.wait_text("class B { }\r");
+    app.wait_for("color tras recargar", || {
+        (app.color_at(0) != tomAutoColor.0).then_some(())
+    });
+}
+
+#[test]
+fn numeric_keypad_changes_the_font_size() {
+    let app = App::start(None);
+    let file = app.config.as_ref().unwrap().join("preferencias.json");
+    for (key, size) in [
+        (VK_ADD, 12),
+        (VK_ADD, 13),
+        (VK_SUBTRACT, 12),
+        (VK_NUMPAD0, 11),
+    ] {
+        let expected = format!("\"puntos\": {size}");
+        app.chord(app.editor(), &[VK_CONTROL], key, || {
+            fs::read_to_string(&file).is_ok_and(|json| json.contains(&expected))
+        });
+    }
+    app.wait_text("");
 }
 
 #[test]

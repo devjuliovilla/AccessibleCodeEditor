@@ -20,6 +20,7 @@ const BUTTON: u16 = 0x80;
 const EDIT: u16 = 0x81;
 const STATIC: u16 = 0x82;
 const LISTBOX: u16 = 0x83;
+const COMBOBOX: u16 = 0x85;
 const LIST_HEIGHT: i16 = 130;
 const TICK: usize = 1;
 const TICK_MS: u32 = 100;
@@ -39,6 +40,8 @@ pub enum Field<'a> {
     Text(&'a str, u16, &'a str),
     /// Etiqueta, identificador y estado inicial.
     Check(&'a str, u16, bool),
+    /// Etiqueta, identificador, opciones y posición inicial.
+    Choice(&'a str, u16, &'a [String], usize),
     /// Etiqueta e identificador de una lista que ocupa todo el ancho.
     List(&'a str, u16),
 }
@@ -101,6 +104,16 @@ fn template(title: &str, fields: &[Field], buttons: &[(u16, &str)], cancel: &str
                 controls.item(BUTTON, style, *id, label, place);
                 count += 1;
                 y += 14;
+            }
+            Field::Choice(label, id, ..) => {
+                let place = [MARGIN, y + 2, LABEL_WIDTH, 9];
+                controls.item(STATIC, 0, 0xFFFF, label, place);
+                let style = WS_TABSTOP.0 | WS_VSCROLL.0 | CBS_DROPDOWNLIST as u32;
+                let x = MARGIN + LABEL_WIDTH;
+                // El alto incluye la lista desplegada.
+                controls.item(COMBOBOX, style, *id, "", [x, y, WIDTH - x - MARGIN, 120]);
+                count += 2;
+                y += 18;
             }
             Field::List(label, id) => {
                 controls.item(STATIC, 0, 0xFFFF, label, [MARGIN, y, WIDTH - 2 * MARGIN, 9]);
@@ -207,9 +220,25 @@ impl Form {
         usize::try_from(self.send(id, LB_GETCURSEL, 0, 0)).ok()
     }
 
+    /// Posición elegida en una lista desplegable.
+    pub fn choice(&self, id: u16) -> usize {
+        self.send(id, CB_GETCURSEL, 0, 0).max(0) as usize
+    }
+
     fn send(&self, id: u16, message: u32, wparam: usize, lparam: isize) -> isize {
         // SAFETY: cada llamada pasa punteros a datos vivos durante el envío.
         unsafe { SendDlgItemMessageW(self.0, id.into(), message, WPARAM(wparam), LPARAM(lparam)).0 }
+    }
+
+    /// Explica por qué un campo no vale y lleva a él.
+    pub fn reject(&self, id: u16, reason: &str) {
+        // SAFETY: controles del propio diálogo.
+        unsafe {
+            if let Ok(field) = GetDlgItem(Some(self.0), id.into()) {
+                let _ = SetFocus(Some(field));
+            }
+        }
+        self.say(reason);
     }
 
     fn set_text(&self, id: u16, text: &str) {
@@ -381,6 +410,13 @@ unsafe extern "system" fn procedure(
                                 Default::default()
                             };
                             let _ = CheckDlgButton(hwnd, (*id).into(), state);
+                        }
+                        Field::Choice(_, id, options, chosen) => {
+                            for option in *options {
+                                let option = HSTRING::from(option);
+                                form.send(*id, CB_ADDSTRING, 0, option.as_ptr() as isize);
+                            }
+                            form.send(*id, CB_SETCURSEL, *chosen, 0);
                         }
                         Field::List(..) => {}
                     }
