@@ -190,6 +190,16 @@ Las gramáticas vienen de two-face 0.5.3, con licencia MIT o Apache 2.0. La de P
 
 Medido el 28 de diciembre de 2026. El ejecutable ocupa 4,0 MB; antes, 3,0. El arranque en caliente sigue en 76 ms de mediana. Un archivo de 10 KiB con color usa 33,9 MiB de working set y 16,8 privados.
 
-## Pendiente de aclarar
+## Fallo intermitente de Deshacer en las pruebas
 
-El 28 de diciembre de 2026 la prueba line_commands_match_the_control_and_undo_at_once falló una vez: el control respondió que no pudo deshacer un duplicado. No se repitió en 60 ejecuciones con carga. La prueba guarda ahora más detalle por si vuelve a ocurrir.
+Dos pruebas fallaron a veces al deshacer. La causa estaba en las pruebas: tres de ellas creaban controles RichEdit a la vez que otras, y el control no lo admite. El editor crea todos los suyos en un solo hilo. Ahora la prueba falla siempre si no toma su turno.
+
+## Archivos recordados
+
+Al cerrar, cambiar o quitar una carpeta se guardan en sesiones.json las rutas abiertas, el archivo activo y la línea y columna de cada uno. Nunca se guarda texto. Está en el perfil de la persona y no en el proyecto. Se recuerdan 50 carpetas y 100 archivos por carpeta.
+
+Solo se recupera al abrir una carpeta sin otros archivos abiertos. Los que faltan se omiten con un aviso hablado. Si el programa se cierra a la fuerza se conserva lo guardado la vez anterior.
+
+## Arranque en frío
+
+Medido el 28 de diciembre de 2026 tras reiniciar el equipo: 314 ms la primera vez y unos 100 ms las siguientes. Se midió 93 minutos después del encendido, sin poder confirmar que nada hubiera leído antes el programa.
