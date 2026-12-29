@@ -121,6 +121,12 @@ pub const ACTIONS: &[Action] = &[
         command::SAVE_AS,
         "guardarComo",
         "Guardar como",
+        &[chord(false, true, true, VK_S)],
+    ),
+    action(
+        command::SAVE_ALL,
+        "guardarTodo",
+        "Guardar todos los documentos con cambios",
         &[ctrl_shift(VK_S)],
     ),
     action(
@@ -383,6 +389,7 @@ const GROUPS: &[(&str, &[u16])] = &[
             command::QUICK_OPEN,
             command::SAVE,
             command::SAVE_AS,
+            command::SAVE_ALL,
             command::CLOSE,
             command::REOPEN,
             command::PREFERENCES,
@@ -675,7 +682,13 @@ impl Shortcuts {
             Ok(entries) => entries,
             Err(problem) => return (result, vec![problem]),
         };
-        let entries = flatten(entries, &mut problems);
+        let mut entries = flatten(entries, &mut problems);
+        // Los archivos anteriores a Guardar todo traen escrito el valor que tenía
+        // Guardar como. No es una elección: ahora ese atajo es del otro.
+        let old = entries.get("guardarComo").and_then(Value::as_str) == Some("Ctrl+Mayús+S");
+        if old && !entries.contains_key("guardarTodo") {
+            entries.remove("guardarComo");
+        }
         for name in entries.keys() {
             if !ACTIONS.iter().any(|a| a.name == name) {
                 problems.push(format!("No existe la acción «{name}»."));
@@ -922,6 +935,26 @@ mod tests {
         let (s, problems) = Shortcuts::parse(twice);
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(["F7", "F8"].contains(&s.label(command::FIND).as_str()));
+    }
+
+    #[test]
+    fn save_as_gives_its_old_shortcut_to_save_all() {
+        let labels = |json: &str| {
+            let (s, problems) = Shortcuts::parse(json);
+            assert!(problems.is_empty(), "{problems:?}");
+            (s.label(command::SAVE_AS), s.label(command::SAVE_ALL))
+        };
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let new = pair("Alt+Mayús+S", "Ctrl+Mayús+S");
+        assert_eq!(labels("{}"), new);
+        let old = r#"{ "Archivo": { "guardarComo": "Ctrl+Mayús+S" } }"#;
+        assert_eq!(labels(old), new);
+        assert_eq!(labels(&Shortcuts::complete(old).unwrap().0), new);
+        // Otro valor sí es una elección.
+        let own = r#"{ "guardarComo": "F7" }"#;
+        assert_eq!(labels(own), pair("F7", "Ctrl+Mayús+S"));
+        let both = r#"{ "guardarComo": "Ctrl+Mayús+S", "guardarTodo": [] }"#;
+        assert_eq!(labels(both), pair("Ctrl+Mayús+S", ""));
     }
 
     #[test]

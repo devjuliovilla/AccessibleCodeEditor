@@ -252,13 +252,7 @@ impl App {
     pub(super) fn resolve_all(&self) -> bool {
         const SAVE: i32 = 1001;
         const DISCARD: i32 = 1002;
-        let changed: Vec<Rc<Doc>> = {
-            let docs = self.docs.borrow();
-            for doc in docs.iter() {
-                doc.modified.set(doc.differs_from_saved());
-            }
-            docs.iter().filter(|d| d.modified.get()).cloned().collect()
-        };
+        let changed = self.changed_docs();
         if let [only] = changed.as_slice() {
             self.activate(self.index_of(only));
             return self.resolve_changes();
@@ -393,7 +387,7 @@ impl App {
                 _ => return false,
             }
         }
-        self.write(&path)
+        self.write_active(&path)
     }
 
     pub(super) fn save_as(&self) -> bool {
@@ -408,7 +402,7 @@ impl App {
                     );
                     return false;
                 }
-                self.write(&path)
+                self.write_active(&path)
             }
             Ok(None) => false,
             Err(e) => {
@@ -428,9 +422,65 @@ impl App {
         );
     }
 
-    fn write(&self, path: &Path) -> bool {
+    /// Guarda todos los documentos con cambios. Solo muestra los que necesitan
+    /// una respuesta, y al terminar vuelve al que estaba activo.
+    pub(super) fn save_all(&self) {
+        let active = self.index_of(&self.doc());
+        let changed = self.changed_docs();
+        if changed.is_empty() {
+            self.announce("No hay cambios que guardar");
+            return;
+        }
+        for doc in &changed {
+            let ready = doc.file.borrow().as_ref().and_then(|f| {
+                let is_same = storage::disk_state(&f.path, f.stamp)
+                    .is_ok_and(|state| state == DiskState::Same);
+                (is_same && !f.read_only && !doc.format.get().mixed_eol).then(|| f.path.clone())
+            });
+            if let Some(path) = ready {
+                self.write(doc, &path);
+            } else {
+                self.activate(self.index_of(doc));
+                self.save();
+            }
+        }
+        if self.index_of(&self.doc()) != active {
+            self.activate(active);
+        }
+        let pending: Vec<String> = self.changed_docs().iter().map(|d| d.name()).collect();
+        let saved = changed.len().saturating_sub(pending.len());
+        let message = match (saved, pending.is_empty()) {
+            (1, true) => format!("Guardado {}", changed[0].name()),
+            (_, true) => format!("Guardados {saved} documentos"),
+            (0, false) => format!("Sin guardar: {}", pending.join(", ")),
+            (_, false) => format!(
+                "Guardados {saved} de {}. Sin guardar: {}",
+                changed.len(),
+                pending.join(", ")
+            ),
+        };
+        self.announce_later(&message);
+    }
+
+    fn changed_docs(&self) -> Vec<Rc<Doc>> {
+        let docs = self.docs.borrow();
+        for doc in docs.iter() {
+            doc.modified.set(doc.differs_from_saved());
+        }
+        docs.iter().filter(|d| d.modified.get()).cloned().collect()
+    }
+
+    fn write_active(&self, path: &Path) -> bool {
+        let saved = self.write(&self.doc(), path);
+        if saved {
+            self.announce(&format!("Guardado {}", self.display_name()));
+        }
+        saved
+    }
+
+    fn write(&self, doc: &Rc<Doc>, path: &Path) -> bool {
         const NORMALIZE: i32 = 1001;
-        let mut format = self.doc().format.get();
+        let mut format = doc.format.get();
         if format.mixed_eol {
             let label = format.eol.label();
             let answer = self.ask(
@@ -446,11 +496,14 @@ impl App {
             }
             format.mixed_eol = false;
         }
-        let text = self.doc().editor.text();
+        let text = doc.editor.text();
         let Ok(bytes) = document::encode(&text, format) else {
             self.error(
                 "No se pudo guardar.",
-                "El texto contiene un carácter Unicode incompleto. El documento sigue abierto con tus cambios.",
+                &format!(
+                    "{} contiene un carácter Unicode incompleto. Sigue abierto con tus cambios.",
+                    doc.name()
+                ),
             );
             return false;
         };
@@ -459,31 +512,30 @@ impl App {
             self.save_failed(path, &e);
             return false;
         }
-        let renamed = self
-            .doc()
+        let renamed = doc
             .file
             .borrow()
             .as_ref()
             .is_none_or(|f| f.path.extension() != path.extension());
-        *self.doc().file.borrow_mut() = Some(FileInfo {
+        *doc.file.borrow_mut() = Some(FileInfo {
             path: path.to_path_buf(),
             stamp: Stamp::of(&bytes),
             read_only: false,
         });
-        self.doc().editor.set_read_only(false);
-        self.doc().format.set(format);
-        self.doc().saved.set(Fingerprint::of(&text));
-        self.refresh_modified();
+        doc.editor.set_read_only(false);
+        doc.format.set(format);
+        doc.saved.set(Fingerprint::of(&text));
+        doc.modified.set(doc.differs_from_saved());
+        self.tabs.rename(self.index_of(doc), &doc.label());
         self.refresh_title();
         self.refresh_status();
         if renamed {
-            self.doc().color_reset.set(true);
+            doc.color_reset.set(true);
             self.request_highlight();
         }
         if is_new && self.tree.root().is_some_and(|root| path.starts_with(root)) {
             self.tree.refresh();
         }
-        self.announce(&format!("Guardado {}", self.display_name()));
         self.request_config_check();
         true
     }

@@ -1,6 +1,7 @@
 //! Navegación de código: definiciones, referencias, símbolos y vuelta atrás.
 
 use super::*;
+use crate::blocks::Blocks;
 
 impl App {
     /// Analiza el documento actual. Si no se puede, explica por qué.
@@ -16,6 +17,21 @@ impl App {
             return None;
         }
         Source::parse(language, &doc.editor.text())
+    }
+
+    /// Bloques del documento, en cualquier lenguaje que los tenga.
+    fn blocks(&self) -> Option<Blocks> {
+        let doc = self.doc();
+        if doc.editor.len() > MAX_COLORED_UNITS {
+            self.announce("El archivo es demasiado grande para buscar sus bloques");
+            return None;
+        }
+        let name = doc.language_name().unwrap_or_default();
+        let blocks = Blocks::of(&name, &doc.editor.text());
+        if blocks.is_none() {
+            self.announce("No conozco los bloques de este tipo de archivo");
+        }
+        blocks
     }
 
     pub(super) fn caret(&self) -> usize {
@@ -492,10 +508,18 @@ impl App {
     }
 
     pub(super) fn go_to_block_edge(&self) {
-        let Some(source) = self.source() else {
+        let Some(blocks) = self.blocks() else {
             return;
         };
-        let Some((position, is_start)) = source.block_edge(self.caret()) else {
+        let caret = self.caret();
+        let name = self.doc().language_name().unwrap_or_default();
+        // El árbol de C# y TypeScript distingue mejor las cabeceras.
+        let edge = if symbols::Language::of(&name).is_some() && !blocks.is_in_tag(caret) {
+            self.source().and_then(|s| s.block_edge(caret))
+        } else {
+            blocks.edge(caret)
+        };
+        let Some((position, is_start)) = edge else {
             self.announce("El cursor no está en un bloque");
             return;
         };
@@ -512,10 +536,10 @@ impl App {
             editor.unfold(caret);
             format!("Bloque expandido, {}", plural(lines, "línea"))
         } else {
-            let Some(source) = self.source() else {
+            let Some(blocks) = self.blocks() else {
                 return;
             };
-            let Some(block) = source.block_lines(caret) else {
+            let Some(block) = blocks.lines(caret) else {
                 self.announce("El cursor no está en un bloque de varias líneas");
                 return;
             };

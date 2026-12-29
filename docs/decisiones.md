@@ -276,7 +276,13 @@ Después de deshacer, rehacer o pegar se repasa la altura de todas las líneas, 
 
 Contraer un bloque tarda unos milisegundos, además del análisis del archivo: unos 20 ms por cada 10 000 letras en la versión de pruebas.
 
-Límites conocidos: la lectura continua y el cursor de revisión de NVDA sí pasan por las líneas contraídas, porque el control las sigue teniendo. Los bloques contraídos no se recuerdan al cerrar el archivo. Solo funciona en los lenguajes con navegación de código.
+Límites conocidos: la lectura continua y el cursor de revisión de NVDA sí pasan por las líneas contraídas, porque el control las sigue teniendo. Los bloques contraídos no se recuerdan al cerrar el archivo. 
+
+C# y TypeScript toman los bloques de su árbol sintáctico. Los demás lenguajes se recorren sin gramática, en src/blocks: basta con saltar cadenas y comentarios, y no pesa ni consume memoria. Ante código a medio escribir, lo que queda sin cerrar se descarta. Límites: las expresiones regulares de PHP y las cadenas interpoladas con llaves sueltas pueden confundirlo.
+
+## Guardar todo
+
+Desde el 29 de diciembre de 2026, Ctrl+Mayús+S guarda todo y Guardar como pasa a Alt+Mayús+S. Los archivos de atajos anteriores traían escrito el valor antiguo, así que si no tienen guardarTodo se toma como valor por defecto y no como una elección.
 
 ## Memoria con proyectos grandes
 

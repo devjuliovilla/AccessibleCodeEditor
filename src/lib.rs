@@ -3,6 +3,7 @@
 pub mod announce;
 pub mod app;
 pub mod background;
+pub mod blocks;
 pub mod dialogs;
 pub mod document;
 pub mod editor;

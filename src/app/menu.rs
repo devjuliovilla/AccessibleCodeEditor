@@ -14,6 +14,7 @@ pub(super) fn build_menu(shortcuts: &Shortcuts) -> Result<HMENU> {
         None,
         Some((command::SAVE, "&Guardar")),
         Some((command::SAVE_AS, "Guardar &como…")),
+        Some((command::SAVE_ALL, "Guardar to&do")),
         None,
         Some((command::CLOSE, "Ce&rrar documento")),
         Some((command::REOPEN, "Rea&brir el último cerrado")),
