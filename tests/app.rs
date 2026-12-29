@@ -1487,6 +1487,47 @@ fn numeric_keypad_changes_the_font_size() {
 }
 
 #[test]
+fn the_window_opens_as_it_was_closed() {
+    let folder = TempFolder::new("ventana", &["x.txt"]);
+    let config = folder.0.join("config");
+    let launch = || {
+        let app = App::launch_with(&[], &config);
+        app.wait_window();
+        app
+    };
+    let place = |app: &App| {
+        let mut rect = Default::default();
+        unsafe { GetWindowRect(app.window.get(), &mut rect) }.unwrap();
+        (rect.left, rect.top, rect.right, rect.bottom)
+    };
+    let maximized = |app: &App| unsafe { IsZoomed(app.window.get()) }.as_bool();
+    let close = |app: App| {
+        app.close();
+        assert!(app.has_exited(WAIT));
+    };
+
+    let app = launch();
+    assert!(!maximized(&app));
+    unsafe { MoveWindow(app.window.get(), 60, 70, 700, 500, true) }.unwrap();
+    let normal = place(&app);
+    let _ = unsafe { ShowWindow(app.window.get(), SW_MAXIMIZE) };
+    app.wait_for("maximizada", || maximized(&app).then_some(()));
+    close(app);
+
+    let app = launch();
+    app.wait_for("sigue maximizada", || maximized(&app).then_some(()));
+    app.wait_focus(app.editor());
+    // Al restaurarla recupera su tamaño anterior.
+    let _ = unsafe { ShowWindow(app.window.get(), SW_RESTORE) };
+    app.wait_for("tamaño anterior", || (place(&app) == normal).then_some(()));
+    close(app);
+
+    let app = launch();
+    assert!(!maximized(&app));
+    assert_eq!(place(&app), normal);
+}
+
+#[test]
 fn a_folder_remembers_its_open_files() {
     let folder = TempFolder::new("recordar", &["p\\a.txt", "p\\b.txt", "p\\c.txt"]);
     let (project, config) = (folder.0.join("p"), folder.0.join("config"));

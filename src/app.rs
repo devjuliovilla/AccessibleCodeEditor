@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor, HBRUSH};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
@@ -152,6 +152,8 @@ const TREE_ID: u16 = 4;
 const TREE_PERCENT: i32 = 25;
 /// Resultados que se muestran al abrir por nombre.
 const MAX_RESULTS: usize = 200;
+/// Una ventana guardada más pequeña se ignora.
+const MIN_WINDOW: i32 = 100;
 /// Texto y fondo de los temas propios, 0x00BBGGRR.
 const LIGHT_COLORS: (u32, u32) = (0x0000_0000, 0x00FF_FFFF);
 const DARK_COLORS: (u32, u32) = (0x00E6_E6E6, 0x001E_1E1E);
@@ -349,7 +351,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
             }
         }
         app.activate(app.index_of(&app.doc()));
-        let _ = ShowWindow(app.hwnd, SW_SHOWDEFAULT);
+        let _ = ShowWindow(app.hwnd, app.restore_window());
         let _ = SetFocus(Some(app.doc().editor.hwnd()));
         // Con el tamaño definitivo ya se puede mostrar el cursor recuperado.
         if app.doc().scroll_to_caret.take() {
@@ -1659,8 +1661,57 @@ impl App {
         true
     }
 
-    /// Recuerda los archivos abiertos de la carpeta actual. Si no se puede
-    /// escribir no se avisa: no se pierde trabajo.
+    /// Coloca la ventana, aún oculta, donde estaba y devuelve cómo mostrarla.
+    fn restore_window(&self) -> SHOW_WINDOW_CMD {
+        let saved = read_config(session::path()).and_then(|c| session::window(&config_text(&c)));
+        let Some(window) = saved else {
+            return SW_SHOWDEFAULT;
+        };
+        let [left, top, right, bottom] = window.place;
+        let placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: SW_HIDE.0 as u32,
+            rcNormalPosition: RECT {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            ..Default::default()
+        };
+        if right - left >= MIN_WINDOW && bottom - top >= MIN_WINDOW {
+            // SAFETY: ventana propia. Windows la corrige si ese monitor ya no está.
+            let _ = unsafe { SetWindowPlacement(self.hwnd, &placement) };
+        }
+        if window.maximized {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_SHOWDEFAULT
+        }
+    }
+
+    /// Al salir: ventana y archivos abiertos.
+    fn save_state(&self) {
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: ventana propia y estructura con su tamaño.
+        if unsafe { GetWindowPlacement(self.hwnd, &mut placement) }.is_ok() {
+            let show = placement.showCmd;
+            let minimized = show == SW_SHOWMINIMIZED.0 as u32;
+            let place = placement.rcNormalPosition;
+            let window = session::Window {
+                maximized: show == SW_SHOWMAXIMIZED.0 as u32
+                    || minimized && placement.flags.contains(WPF_RESTORETOMAXIMIZED),
+                place: [place.left, place.top, place.right, place.bottom],
+            };
+            update_state(|json| session::set_window(json, window));
+        }
+        self.save_session();
+    }
+
+    /// Recuerda los archivos abiertos de la carpeta actual.
     fn save_session(&self) {
         let Some(folder) = self.tree.root() else {
             return;
@@ -1683,18 +1734,7 @@ impl App {
                 column: caret - doc.editor.line_start(caret).min(caret),
             });
         }
-        let Some(path) = session::path() else {
-            return;
-        };
-        let old = read_config(Some(path.clone())).map(|c| config_text(&c));
-        let json = session::update(old.as_deref().unwrap_or(""), &folder, &session);
-        if old.is_none() && session.files.is_empty() || old.as_deref() == Some(&json) {
-            return;
-        }
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = storage::save(&path, json.as_bytes());
+        update_state(|json| session::update(json, &folder, &session));
     }
 
     /// Recupera los archivos que la carpeta tenía abiertos, si aún no hay
@@ -2769,7 +2809,7 @@ impl App {
             }
             WM_CLOSE => {
                 if !self.busy.get() && self.resolve_all() {
-                    self.save_session();
+                    self.save_state();
                     // SAFETY: ventana propia.
                     let _ = unsafe { DestroyWindow(self.hwnd) };
                 }
@@ -2782,7 +2822,7 @@ impl App {
             }
             WM_ENDSESSION => {
                 if wparam.0 != 0 {
-                    self.save_session();
+                    self.save_state();
                 }
             }
             WM_DESTROY => {
@@ -2834,6 +2874,23 @@ fn position_of(text: &[u16], line: usize, column: usize) -> usize {
         start += content.len() + 1;
     }
     text.len()
+}
+
+/// Cambia sesiones.json. Si no se puede escribir no se avisa: no se pierde
+/// trabajo.
+fn update_state(change: impl FnOnce(&str) -> String) {
+    let Some(path) = session::path() else {
+        return;
+    };
+    let old = read_config(Some(path.clone())).map_or(String::new(), |c| config_text(&c));
+    let json = change(&old);
+    if json == old {
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = storage::save(&path, json.as_bytes());
 }
 
 fn read_config(path: Option<PathBuf>) -> Option<Vec<u8>> {

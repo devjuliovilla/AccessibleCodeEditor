@@ -76,7 +76,7 @@ Ctrl+Mayús+E va al árbol, Ctrl+B lo muestra o lo oculta y F5 lo actualiza.
 
 F6 pasa por el texto, el árbol y las pestañas.
 
-Al volver a abrir una carpeta se recuperan sus archivos abiertos y la línea en la que estabas. Se puede desactivar en las preferencias.
+Al volver a abrir una carpeta se recuperan sus archivos abiertos y la línea en la que estabas. Se puede desactivar en las preferencias. La ventana también se abre como la dejaste, maximizada o no.
 
 ## Preferencias
 

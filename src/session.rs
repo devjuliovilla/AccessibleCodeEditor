@@ -24,6 +24,14 @@ pub struct Session {
     pub active: usize,
 }
 
+/// Tamaño y posición de la ventana sin maximizar, y si estaba maximizada.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub maximized: bool,
+    /// Izquierda, arriba, derecha y abajo.
+    pub place: [i32; 4],
+}
+
 pub fn path() -> Option<PathBuf> {
     crate::shortcuts::folder().map(|f| f.join("sesiones.json"))
 }
@@ -34,11 +42,34 @@ fn key(folder: &Path) -> String {
     clean.to_string_lossy().to_lowercase()
 }
 
-fn entries(json: &str) -> Vec<Value> {
-    // Un archivo dañado equivale a no recordar nada: lo escribe el programa.
-    let parsed: Option<Value> = serde_json::from_str(json).ok();
-    let list = parsed.and_then(|v| v["carpetas"].as_array().cloned());
-    list.unwrap_or_default()
+/// Un archivo dañado equivale a no recordar nada: lo escribe el programa.
+fn read(json: &str) -> Value {
+    let parsed = serde_json::from_str(json).ok();
+    parsed.filter(Value::is_object).unwrap_or_else(|| json!({}))
+}
+
+fn write(root: &Value) -> String {
+    format!("{root:#}\n")
+}
+
+fn entries(root: &Value) -> Vec<Value> {
+    root["carpetas"].as_array().cloned().unwrap_or_default()
+}
+
+pub fn window(json: &str) -> Option<Window> {
+    let entry = &read(json)["ventana"];
+    let place = entry["lugar"].as_array()?.iter();
+    let place: Option<Vec<i32>> = place.map(|v| v.as_i64()?.try_into().ok()).collect();
+    Some(Window {
+        maximized: entry["maximizada"].as_bool()?,
+        place: place?.try_into().ok()?,
+    })
+}
+
+pub fn set_window(json: &str, window: Window) -> String {
+    let mut root = read(json);
+    root["ventana"] = json!({ "maximizada": window.maximized, "lugar": window.place });
+    write(&root)
 }
 
 fn is_for(entry: &Value, folder: &Path) -> bool {
@@ -47,7 +78,7 @@ fn is_for(entry: &Value, folder: &Path) -> bool {
 }
 
 pub fn find(json: &str, folder: &Path) -> Session {
-    let entries = entries(json);
+    let entries = entries(&read(json));
     let Some(entry) = entries.iter().find(|e| is_for(e, folder)) else {
         return Session::default();
     };
@@ -68,7 +99,8 @@ pub fn find(json: &str, folder: &Path) -> Session {
 
 /// Contenido nuevo del archivo. Una sesión sin archivos se olvida.
 pub fn update(json: &str, folder: &Path, session: &Session) -> String {
-    let mut entries = entries(json);
+    let mut root = read(json);
+    let mut entries = entries(&root);
     entries.retain(|e| !is_for(e, folder));
     if !session.files.is_empty() {
         let files: Vec<Value> = session
@@ -90,7 +122,8 @@ pub fn update(json: &str, folder: &Path, session: &Session) -> String {
         entries.insert(0, entry);
     }
     entries.truncate(MAX_FOLDERS);
-    format!("{:#}\n", json!({ "carpetas": entries }))
+    root["carpetas"] = entries.into();
+    write(&root)
 }
 
 #[cfg(test)]
@@ -123,6 +156,25 @@ mod tests {
         let json = update(&json, a, &Session::default());
         assert_eq!(find(&json, a), Session::default());
         assert_eq!(find(&json, b), session("b.txt"));
+    }
+
+    #[test]
+    fn the_window_is_kept_apart_from_folders() {
+        let window = Window {
+            maximized: true,
+            place: [-1500, 20, -300, 900],
+        };
+        let folder = Path::new("C:\\uno");
+        let json = update(&set_window("", window), folder, &session("a"));
+        assert_eq!(super::window(&json), Some(window));
+        let json = set_window(&json, window);
+        assert_eq!(find(&json, folder), session("a"));
+        for json in [
+            "",
+            r#"{ "ventana": { "maximizada": true, "lugar": [1, 2] } }"#,
+        ] {
+            assert_eq!(super::window(json), None);
+        }
     }
 
     #[test]
