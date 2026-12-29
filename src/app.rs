@@ -864,7 +864,7 @@ impl App {
             command::EDIT_SHORTCUTS => self.edit_shortcuts(),
             command::ABOUT => self.error(
                 concat!("AccessibleCodeEditor ", env!("CARGO_PKG_VERSION")),
-                "Editor de código local para Windows. En desarrollo.",
+                "Editor de código local para Windows. Versión beta.\nSoftware libre con licencia GPL 3, sin ninguna garantía.",
             ),
             _ => {}
         }
