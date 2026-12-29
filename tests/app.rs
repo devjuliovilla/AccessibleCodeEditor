@@ -813,7 +813,10 @@ fn a_screen_reader_can_read_and_hear_the_editor() {
         // Lo que ven Narrador y las herramientas basadas en UIA.
         let automation: IUIAutomation =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-        let element = automation.ElementFromHandle(app.editor()).unwrap();
+        // Con el equipo ocupado, Windows puede fallar la primera vez.
+        let element = app.wait_for("elemento accesible", || {
+            automation.ElementFromHandle(app.editor()).ok()
+        });
         println!(
             "UIA: nombre {:?}, tipo {:?}, clase {:?}, proveedor {:?}",
             element.CurrentName().unwrap(),
@@ -1909,7 +1912,10 @@ fn changes_are_found_even_without_notifications() {
     mute();
     app.type_text("a");
     app.command(command::SAVE);
-    app.wait_for("guardado", || (file.bytes() == b"ax").then_some(()));
+    // Mientras el editor sustituye el archivo, un instante no se puede leer.
+    app.wait_for("guardado", || {
+        fs::read(&file.0).is_ok_and(|b| b == b"ax").then_some(())
+    });
     mute();
     app.type_text("b");
     app.close();

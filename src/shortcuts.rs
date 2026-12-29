@@ -338,7 +338,7 @@ pub const ACTIONS: &[Action] = &[
         command::BLOCK,
         "irAlBloque",
         "Ir al final o al principio del bloque",
-        &[ctrl_shift(VK_OEM_5)],
+        &[ctrl_shift(VK_B)],
     ),
     action(
         command::BACK,

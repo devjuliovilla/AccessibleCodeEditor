@@ -94,7 +94,7 @@ F12 va a la definición del nombre en el que está el cursor, aunque esté en ot
 
 Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+Av Pág y Alt+Re Pág van al método o clase siguiente y anterior.
 
-Ctrl+Mayús+punto dice en qué clase y método estás. El menú Navegación tiene además el salto al final o al principio del bloque.
+Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
 
 Se busca por nombre, sin conocer los tipos. Si hay varias definiciones posibles se muestra una lista. No encuentra lo que está en bibliotecas, como .NET o node_modules.
 
