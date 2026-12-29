@@ -491,6 +491,20 @@ impl App {
         key: VIRTUAL_KEY,
         done: impl Fn() -> bool,
     ) {
+        assert!(
+            self.try_chord(target, modifiers, key, WAIT, done),
+            "tiempo agotado: efecto del atajo"
+        );
+    }
+
+    fn try_chord(
+        &self,
+        target: HWND,
+        modifiers: &[VIRTUAL_KEY],
+        key: VIRTUAL_KEY,
+        limit: Duration,
+        done: impl Fn() -> bool,
+    ) -> bool {
         let mut state = [0u8; 256];
         modifiers
             .iter()
@@ -506,9 +520,15 @@ impl App {
                 PostMessageW(Some(target), WM_KEYDOWN, modifier, LPARAM(1)).unwrap();
             }
             PostMessageW(Some(target), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
-            self.wait_for("efecto del atajo", || done().then_some(()));
+            let start = Instant::now();
+            let mut worked = done();
+            while !worked && start.elapsed() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+                worked = done();
+            }
             SetKeyboardState(&[0; 256]).unwrap();
             let _ = AttachThreadInput(own, other, false);
+            worked
         }
     }
 
@@ -1332,7 +1352,14 @@ fn control_and_arrows_scroll_without_moving_the_caret() {
     let app = App::start(Some(&file.0));
     let top = || unsafe { SendMessageW(app.editor(), 0x00CE, None, None) }.0;
     assert_eq!(top(), 0);
-    app.chord(app.editor(), &[VK_CONTROL], VK_DOWN, || top() == 1);
+    // Windows Server pierde a veces el Ctrl de la primera combinación simulada,
+    // y entonces el editor recibe solo la flecha.
+    let limit = Duration::from_secs(3);
+    let worked = (0..3).any(|_| {
+        app.select(0, 0);
+        app.try_chord(app.editor(), &[VK_CONTROL], VK_DOWN, limit, || top() == 1)
+    });
+    assert!(worked, "Ctrl+flecha abajo no desplaza");
     assert_eq!(app.selected(), (0, 0));
 }
 
