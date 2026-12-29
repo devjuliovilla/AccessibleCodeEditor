@@ -658,22 +658,38 @@ pub struct Request {
     pub name: String,
 }
 
+#[derive(Debug, Default)]
+pub struct Results {
+    pub locations: Vec<Location>,
+    /// Había más resultados de los que se muestran.
+    pub partial: bool,
+    /// Archivos del lenguaje que no se pudieron leer o son demasiado grandes.
+    pub skipped: usize,
+}
+
+/// El archivo no se pudo revisar.
+struct Skipped;
+
 /// Busca en varios archivos a la vez. `open` tiene el texto de los que tienen
-/// cambios sin guardar. Indica también si faltan resultados.
+/// cambios sin guardar.
 pub fn search(
     request: &Request,
     files: &[PathBuf],
     open: &HashMap<PathBuf, Vec<u16>>,
     cancelled: &AtomicBool,
-) -> (Vec<Location>, bool) {
+) -> Results {
     let next = AtomicUsize::new(0);
+    let skipped = AtomicUsize::new(0);
     let found: Mutex<Vec<Location>> = Mutex::default();
     let work = || {
         while let Some(path) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            let locations = search_file(request, path, open.get(path));
+            let Ok(locations) = search_file(request, path, open.get(path)) else {
+                skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             if !locations.is_empty()
                 && let Ok(mut found) = found.lock()
             {
@@ -698,34 +714,51 @@ pub fn search(
     found.sort_by(|a, b| (&a.path, a.start).cmp(&(&b.path, b.start)));
     let partial = found.len() > MAX_LOCATIONS;
     found.truncate(MAX_LOCATIONS);
-    (found, partial)
+    Results {
+        locations: found,
+        partial,
+        skipped: skipped.into_inner(),
+    }
 }
 
-fn search_file(request: &Request, path: &Path, open: Option<&Vec<u16>>) -> Vec<Location> {
+fn search_file(
+    request: &Request,
+    path: &Path,
+    open: Option<&Vec<u16>>,
+) -> Result<Vec<Location>, Skipped> {
     let language = path
         .file_name()
         .and_then(|n| Language::of(&n.to_string_lossy()));
     let Some(language) = language.filter(|l| l.is_related(request.language)) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
+    // `None` si no menciona el nombre.
     let read = || {
-        if std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
-            return None;
+        let size = match std::fs::metadata(path) {
+            Ok(data) => data.len(),
+            // Se borró tras recorrer la carpeta: no falta nada por revisar.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(Skipped),
+        };
+        if size > MAX_FILE_BYTES {
+            return Err(Skipped);
         }
-        let bytes = std::fs::read(path).ok()?;
+        let bytes = std::fs::read(path).map_err(|_| Skipped)?;
         // Casi ningún archivo menciona el nombre: analizar solo los que sí.
         if std::str::from_utf8(&bytes).is_ok_and(|text| !text.contains(&request.name)) {
-            return None;
+            return Ok(None);
         }
-        Some(document::decode(&bytes).ok()?.text)
+        let decoded = document::decode(&bytes).map_err(|_| Skipped)?;
+        Ok(Some(decoded.text))
     };
     let source = match open {
         Some(text) => Source::parse(language, text),
-        None => read().and_then(|text| Source::parse(language, &text)),
+        None => match read()? {
+            Some(text) => Source::parse(language, &text),
+            None => return Ok(Vec::new()),
+        },
     };
-    let Some(source) = source else {
-        return Vec::new();
-    };
+    let source = source.ok_or(Skipped)?;
     let mut found = match request.search {
         Search::Definitions => source.definitions(&request.name),
         Search::References => source.references(&request.name),
@@ -733,7 +766,7 @@ fn search_file(request: &Request, path: &Path, open: Option<&Vec<u16>>) -> Vec<L
     for location in &mut found {
         location.path = Some(path.to_path_buf());
     }
-    found
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -932,7 +965,14 @@ mod tests {
             write("c.ts", "class Cliente { }"),
             write("d.cs", "class Vieja { }"),
             write("e.cs", "[Ruta] class RutaAttribute { }"),
+            write("enorme.cs", ""),
+            root.join("borrado.cs"),
+            write("enorme.txt", ""),
         ];
+        for big in [&files[5], &files[7]] {
+            let file = std::fs::File::options().write(true).open(big).unwrap();
+            file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        }
         let open = HashMap::from([(files[3].clone(), units("class Cliente { }"))]);
         let run = |search, text: &str, member| {
             let target = Target {
@@ -947,8 +987,10 @@ mod tests {
                 target,
                 name: text.into(),
             };
-            let (found, partial) = super::search(&request, &files, &open, &AtomicBool::new(false));
-            assert!(!partial);
+            let results = super::search(&request, &files, &open, &AtomicBool::new(false));
+            assert!(!results.partial);
+            assert_eq!(results.skipped, 1, "solo el código demasiado grande");
+            let found = results.locations;
             let name = |l: &Location| l.path.as_ref()?.file_name()?.to_str().map(str::to_owned);
             let found = found
                 .iter()

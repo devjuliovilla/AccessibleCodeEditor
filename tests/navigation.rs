@@ -65,7 +65,9 @@ fn measure_navigation() {
                     name: target.name.clone(),
                     target,
                 };
-                found = search(&request, &files, &HashMap::new(), &never).0.len();
+                found = search(&request, &files, &HashMap::new(), &never)
+                    .locations
+                    .len();
                 times.push(start.elapsed());
             } else {
                 found = 1;

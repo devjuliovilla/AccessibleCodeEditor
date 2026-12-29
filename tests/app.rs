@@ -1749,6 +1749,12 @@ fn code_navigation_is_spoken() {
         "Definiciones de Nada: ninguna en la carpeta",
     );
     expect(command::REFERENCES, "No hay más referencias a Nada");
+    // Un archivo que no se pudo revisar no se calla.
+    let big = fs::File::create(folder.0.join("enorme.cs")).unwrap();
+    big.set_len(3 * 1024 * 1024).unwrap();
+    app.command(command::DEFINITION);
+    let text = heard.recv_timeout(WAIT).unwrap();
+    assert!(text.ends_with(". 1 archivo sin revisar"), "{text}");
     expect(command::CONTEXT, "método Uno, clase A");
     expect(command::BACK, "No hay una posición anterior");
     expect(command::BLOCK, "Final, línea 1");
@@ -1796,6 +1802,173 @@ fn dialog_fields_have_accessible_names() {
     app.wait_no_dialog();
     app.command(command::GO_TO_LINE);
     check(field::LINE, "Línea, de 1 a 1:", UIA_EditControlTypeId);
+}
+
+/// Impide que otro proceso lea el archivo mientras exista.
+fn block(path: &Path) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    options.read(true).share_mode(0).open(path).unwrap()
+}
+
+#[test]
+fn blocked_preferences_are_never_replaced() {
+    let folder = TempFolder::new("bloqueadas", &["config\\x.txt"]);
+    let config = folder.0.join("config");
+    let file = config.join("preferencias.json");
+    let original = "{ \"puntos\": 30, \"tema\": \"oscuro\" }";
+    fs::write(&file, original).unwrap();
+
+    // Bloqueadas al arrancar: no se pueden dar por inexistentes.
+    let lock = block(&file);
+    let app = App::launch_with(&[], &config);
+    app.wait_window();
+    app.command(command::WRAP);
+    app.answer(CANCEL);
+    app.command(command::PREFERENCES);
+    app.answer(CANCEL);
+    drop(lock);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+
+    let saved = |points: &str| {
+        app.wait_for("preferencias guardadas", || {
+            let json = fs::read_to_string(&file).ok()?;
+            (json.contains(points) && json.contains("oscuro")).then_some(())
+        });
+    };
+    app.command(command::ZOOM_IN);
+    saved("\"puntos\": 31");
+
+    // Bloqueadas con el programa abierto.
+    let lock = block(&file);
+    let check_config = WM_APP + 2;
+    unsafe { SendMessageW(app.window.get(), check_config, None, None) };
+    drop(lock);
+    app.command(command::ZOOM_IN);
+    saved("\"puntos\": 32");
+}
+
+#[test]
+fn blocked_sessions_are_never_replaced() {
+    let folder = TempFolder::new("sesiones", &["p\\a.txt", "config\\x.txt"]);
+    let config = folder.0.join("config");
+    let file = config.join("sesiones.json");
+    let original = r#"{ "carpetas": [{ "carpeta": "C:\\otra", "archivos": [] }] }"#;
+    fs::write(&file, original).unwrap();
+    let app = App::launch_with(&[&folder.0.join("p")], &config);
+    app.wait_window();
+    let lock = block(&file);
+    app.close();
+    assert!(app.has_exited(WAIT));
+    drop(lock);
+    let after = fs::read_to_string(&file).unwrap();
+    assert!(after.contains("otra"), "{after}");
+}
+
+#[test]
+fn windows_closed_together_keep_every_session() {
+    let names = ["p1", "p2", "p3", "p4"];
+    let folder = TempFolder::new("juntas", &["p1\\a", "p2\\a", "p3\\a", "p4\\a"]);
+    let config = folder.0.join("config");
+    let apps = names.map(|name| {
+        let project = folder.0.join(name);
+        let app = App::launch_with(&[&project, &project.join("a")], &config);
+        app.wait_window();
+        app.wait_title(&format!("a - {name}"));
+        app
+    });
+    apps.iter().for_each(App::close);
+    assert!(apps.iter().all(|app| app.has_exited(WAIT)));
+    let json = fs::read_to_string(config.join("sesiones.json")).unwrap();
+    for name in names {
+        assert!(json.contains(&format!("{name}\\\\a")), "{name}: {json}");
+    }
+}
+
+#[test]
+fn changes_are_found_even_without_notifications() {
+    let file = TempFile::new("sin avisos.txt", b"x");
+    let app = App::start(Some(&file.0));
+    let mute = || unsafe {
+        // EM_SETEVENTMASK
+        SendMessageW(app.editor(), WM_USER + 69, None, Some(LPARAM(0)));
+    };
+    mute();
+    app.type_text("a");
+    app.command(command::SAVE);
+    app.wait_for("guardado", || (file.bytes() == b"ax").then_some(()));
+    mute();
+    app.type_text("b");
+    app.close();
+    app.answer(FIRST);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(file.bytes(), b"abx");
+}
+
+#[test]
+fn a_very_large_file_is_confirmed_first() {
+    let file = TempFile::new("enorme.txt", b"");
+    let big = fs::OpenOptions::new().write(true).open(&file.0).unwrap();
+    big.set_len(21 * 1024 * 1024).unwrap();
+    drop(big);
+    let app = App::launch(Some(&file.0));
+    app.answer(CANCEL);
+    app.wait_window();
+    app.wait_title("Sin título");
+    assert!(app.find("#32770").is_none(), "cancelar no muestra errores");
+    drop(app);
+
+    // Al aceptar se intenta abrir: son ceros, así que se rechaza por binario.
+    let app = App::launch(Some(&file.0));
+    app.answer(FIRST);
+    app.answer(CANCEL);
+    app.wait_window();
+}
+
+#[test]
+fn a_result_waits_for_the_open_dialog() {
+    let folder = TempFolder::new("esperar", &["x.txt"]);
+    fs::write(folder.0.join("a.cs"), "class A { Otra x; }\n").unwrap();
+    fs::write(folder.0.join("b.cs"), "class Otra { }\n").unwrap();
+    let paths = [&*folder.0, &folder.0.join("a.cs")];
+    let app = App::launch_with(&paths, &folder.0.join("config"));
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    app.select(10, 10);
+    app.command(command::DEFINITION);
+    app.command(command::FIND);
+    app.dialog();
+    std::thread::sleep(Duration::from_millis(300));
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    app.wait_title(&folder.title("b.cs"));
+}
+
+/// El mensaje que provoca el fallo solo existe al compilar para desarrollo.
+#[cfg(debug_assertions)]
+#[test]
+fn an_internal_error_keeps_a_copy_of_the_changes() {
+    let folder = TempFolder::new("fallo", &["a.txt", "b.txt"]);
+    let config = folder.0.join("config");
+    let paths = [&*folder.0.join("a.txt"), &folder.0.join("b.txt")];
+    let before = fs::read(paths[0]).unwrap();
+    let app = App::launch_with(&paths, &config);
+    app.wait_window();
+    app.command(command::PREVIOUS_TAB);
+    app.wait_title("a.txt");
+    app.type_text("nuevo");
+    app.wait_title("*a.txt, modificado");
+    let fail = WM_APP + 99;
+    unsafe { PostMessageW(Some(app.window.get()), fail, WPARAM(0), LPARAM(0)) }.unwrap();
+    app.answer(CANCEL);
+    assert!(app.has_exited(WAIT));
+    assert_eq!(fs::read(paths[0]).unwrap(), before, "el original no cambia");
+    let copies = fs::read_dir(config.join("recuperados")).unwrap();
+    let copy = copies.map(|c| c.unwrap().path()).next().unwrap();
+    let names: Vec<_> = fs::read_dir(&copy).unwrap().collect();
+    assert_eq!(names.len(), 1, "solo el que tenía cambios");
+    let text = fs::read(copy.join("1-a.txt")).unwrap();
+    assert_eq!(text, [b"nuevo", before.as_slice()].concat());
 }
 
 #[test]

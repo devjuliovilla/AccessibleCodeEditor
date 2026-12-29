@@ -2,11 +2,12 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -30,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, PCWSTR, Result, w};
 
 use crate::announce::Announcer;
+use crate::background;
 use crate::dialogs::{self, CANCEL};
 use crate::document::{self, DecodeError, Decoded, Fingerprint, Format};
 use crate::editor::{self, Editor, Selection, client_size};
@@ -41,11 +43,12 @@ use crate::preferences::{
     self, COLORS, Color, DEFAULT_FONT_SIZE, FONT_SIZES, Preferences, TAB_WIDTHS, THEMES,
     TREE_SIDES, Theme,
 };
+use crate::recovery;
 use crate::search::{self, GoToError, Query, Step};
 use crate::session::{self, OpenFile, Session};
 use crate::shortcuts::{self, ACTIONS, Shortcuts};
 use crate::storage::{self, DiskState, Stamp};
-use crate::symbols::{self, Location, Search, Source, Symbol};
+use crate::symbols::{self, Location, Results, Search, Source, Symbol};
 use crate::tabs::Tabs;
 use crate::tree::{self, Tree};
 
@@ -179,6 +182,19 @@ const TIMER_HIGHLIGHT: usize = 1;
 const TIMER_PAINT: usize = 2;
 const TIMER_STATUS: usize = 3;
 const TIMER_ANNOUNCE: usize = 4;
+const TIMER_LOOKUP: usize = 5;
+const TIMER_CONFIG: usize = 6;
+/// Espera antes de volver a leer una configuración que otro programa bloquea.
+const CONFIG_RETRY_MS: u32 = 1000;
+/// Espera máxima para escribir sesiones.json si otra ventana lo está usando.
+const STATE_WAIT: Duration = Duration::from_secs(2);
+/// Desde este tamaño abrir un archivo tarda segundos y se pregunta antes.
+const LARGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+/// Un archivo mayor no se abre: el control no podría con él.
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// Falla a propósito, para probar la recuperación. No existe en la versión final.
+#[cfg(debug_assertions)]
+const WM_TEST_FAILURE: u32 = WM_APP + 99;
 /// Al cerrarse un menú, NVDA lee el editor y cortaría un aviso inmediato.
 const AFTER_MENU_MS: u32 = 500;
 /// Espera tras la última pulsación antes de volver a analizar.
@@ -267,6 +283,12 @@ impl Doc {
         }))
     }
 
+    /// Compara el texto real con lo guardado.
+    fn differs_from_saved(&self) -> bool {
+        let saved = self.saved.get();
+        self.editor.len() != saved.len || Fingerprint::of(&self.editor.text()) != saved
+    }
+
     fn name(&self) -> String {
         self.file.borrow().as_ref().map_or_else(
             || "Sin título".into(),
@@ -315,6 +337,8 @@ struct App {
     shortcuts_file: RefCell<Option<Vec<u8>>>,
     preferences: RefCell<Preferences>,
     preferences_file: RefCell<Option<Vec<u8>>>,
+    /// Existe un archivo de configuración que no se pudo leer.
+    config_blocked: Cell<bool>,
     tabs: Tabs,
     tree: Tree,
     tree_visible: Cell<bool>,
@@ -360,6 +384,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
         let app = App::create()?;
         // La ventana solo recibe este puntero mientras `app` sigue vivo.
         SetWindowLongPtrW(app.hwnd, GWLP_USERDATA, &raw const *app as isize);
+        rescue_on_panic(&app);
         for path in paths {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() {
@@ -387,6 +412,7 @@ pub fn run(paths: Vec<PathBuf>) -> Result<()> {
                 DispatchMessageW(&message);
             }
         }
+        RUNNING.take();
         Ok(())
     }
 }
@@ -400,7 +426,7 @@ struct Place {
 
 /// Búsqueda en marcha en los archivos de la carpeta.
 struct Lookup {
-    results: Receiver<(Vec<Location>, bool)>,
+    results: Receiver<Results>,
     cancelled: Arc<AtomicBool>,
     search: Search,
     name: String,
@@ -576,7 +602,8 @@ impl App {
                 lpszClassName: CLASS_NAME,
                 ..Default::default()
             });
-            let preferences = match read_config(preferences::path()) {
+            // Si no se puede leer, se avisa y se reintenta con la ventana visible.
+            let preferences = match read_config(preferences::path()).ok().flatten() {
                 Some(content) => Preferences::parse(&config_text(&content)).0,
                 None => Preferences::default(),
             };
@@ -630,6 +657,7 @@ impl App {
                 preferences: RefCell::new(preferences),
                 // Se vuelve a leer con la ventana visible para avisar de errores.
                 preferences_file: RefCell::new(None),
+                config_blocked: Cell::new(false),
                 tabs,
                 tree,
                 tree_visible: Cell::new(true),
@@ -673,6 +701,11 @@ impl App {
         let previous = self.busy.replace(true);
         let result = show();
         self.busy.set(previous);
+        if !previous && self.lookup.borrow().is_some() {
+            // Un resultado que llegó con el diálogo abierto. Se espera a que el
+            // lector termine con el cambio de foco.
+            self.set_timer(TIMER_LOOKUP, AFTER_MENU_MS);
+        }
         // SAFETY: ventana propia.
         let _ = unsafe { SetFocus(Some(self.doc().editor.hwnd())) };
         result
@@ -820,9 +853,7 @@ impl App {
 
     /// Compara con lo guardado. Deshacer hasta ese punto limpia la marca.
     fn refresh_modified(&self) {
-        let saved = self.doc().saved.get();
-        let modified = self.doc().editor.len() != saved.len
-            || Fingerprint::of(&self.doc().editor.text()) != saved;
+        let modified = self.doc().differs_from_saved();
         if self.doc().modified.replace(modified) != modified {
             self.refresh_title();
             self.refresh_status();
@@ -1009,6 +1040,22 @@ impl App {
 
     /// Lee un archivo en un documento nuevo, sin tocar los que hay abiertos.
     fn read(&self, path: &Path) -> Option<Rc<Doc>> {
+        const OPEN: i32 = 1001;
+        let size = file_size(path);
+        if (LARGE_FILE_BYTES..=MAX_FILE_BYTES).contains(&size) {
+            let answer = self.ask(
+                "El archivo es muy grande.",
+                &format!(
+                    "{}\nOcupa {} MB. El editor puede tardar en responder mientras lo abre.",
+                    path.display(),
+                    size / (1024 * 1024)
+                ),
+                &[(OPEN, "&Abrir"), (CANCEL, "&Cancelar")],
+            );
+            if answer != OPEN {
+                return None;
+            }
+        }
         match read_file(path) {
             Ok((decoded, info)) => self.new_doc(&decoded.text, decoded.format, Some(info)),
             Err((message, detail)) => {
@@ -1050,6 +1097,9 @@ impl App {
         const DISCARD: i32 = 1002;
         let changed: Vec<Rc<Doc>> = {
             let docs = self.docs.borrow();
+            for doc in docs.iter() {
+                doc.modified.set(doc.differs_from_saved());
+            }
             docs.iter().filter(|d| d.modified.get()).cloned().collect()
         };
         if let [only] = changed.as_slice() {
@@ -1086,6 +1136,7 @@ impl App {
     fn resolve_changes(&self) -> bool {
         const SAVE: i32 = 1001;
         const DISCARD: i32 = 1002;
+        self.refresh_modified();
         if !self.doc().modified.get() {
             return true;
         }
@@ -1121,6 +1172,7 @@ impl App {
         const RELOAD: i32 = 1001;
         const SAVE_AS: i32 = 1002;
         const OVERWRITE: i32 = 1003;
+        self.refresh_modified();
         let current = self
             .doc()
             .file
@@ -1659,7 +1711,11 @@ impl App {
             Search::References => source.local_references(&target).unwrap_or_default(),
         };
         if !local.is_empty() {
-            self.show_locations(search, &target.name, &local, false);
+            let results = Results {
+                locations: local,
+                ..Results::default()
+            };
+            self.show_locations(search, &target.name, &results);
             return;
         }
         let name = source
@@ -1686,10 +1742,14 @@ impl App {
         let root = self.tree.root();
         let ignored = self.preferences.borrow().ignored.clone();
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (sender, results) = channel();
         let window = self.hwnd.0 as usize;
+        let notify = move || {
+            let window = Some(HWND(window as *mut _));
+            // SAFETY: si la ventana ya no existe, la llamada solo falla.
+            let _ = unsafe { PostMessageW(window, WM_LOOKUP, WPARAM(0), LPARAM(0)) };
+        };
         let stop = cancelled.clone();
-        let started = std::thread::Builder::new().spawn(move || {
+        let started = background::spawn(notify, move || {
             let key = |path: &Path| path.to_string_lossy().to_lowercase();
             let mut files = open_files;
             let open: HashSet<String> = files.iter().map(|p| key(p)).collect();
@@ -1700,17 +1760,17 @@ impl App {
                 let paths = found.into_iter().map(|f| f.path);
                 files.extend(paths.filter(|p| !open.contains(&key(p))));
             }
-            let (found, limited) = symbols::search(&request, &files, &texts, &stop);
-            if !stop.load(Ordering::Relaxed) && sender.send((found, partial || limited)).is_ok() {
-                let window = Some(HWND(window as *mut _));
-                // SAFETY: si la ventana ya no existe, la llamada solo falla.
-                let _ = unsafe { PostMessageW(window, WM_LOOKUP, WPARAM(0), LPARAM(0)) };
-            }
+            let mut results = symbols::search(&request, &files, &texts, &stop);
+            results.partial |= partial;
+            results
         });
-        if let Err(e) = started {
-            self.error("No se pudo buscar en la carpeta.", &e.to_string());
-            return;
-        }
+        let results = match started {
+            Ok(results) => results,
+            Err(e) => {
+                self.error("No se pudo buscar en la carpeta.", &e.to_string());
+                return;
+            }
+        };
         // Solo se oye si tarda: el resultado lo sustituye.
         self.announce_later(&format!("Buscando {name}"));
         *self.lookup.borrow_mut() = Some(Lookup {
@@ -1724,29 +1784,43 @@ impl App {
     }
 
     fn receive_lookup(&self) {
+        if self.busy.get() {
+            // `modal` lo atiende al cerrarse el diálogo.
+            return;
+        }
         let lookup = self.lookup.take();
         let Some(lookup) = lookup else {
             return;
         };
-        let Ok((found, partial)) = lookup.results.try_recv() else {
-            // El aviso era de una búsqueda anterior.
-            *self.lookup.borrow_mut() = Some(lookup);
-            return;
+        let results = match lookup.results.try_recv() {
+            Err(TryRecvError::Empty) => {
+                // El aviso era de una búsqueda anterior.
+                *self.lookup.borrow_mut() = Some(lookup);
+                return;
+            }
+            Ok(results) => Some(results),
+            Err(TryRecvError::Disconnected) => None,
         };
         self.kill_timer(TIMER_ANNOUNCE);
         self.pending_announcement.take();
-        if self.busy.get() {
+        let Some(results) = results else {
+            self.announce(&format!("Falló la búsqueda de {}", lookup.name));
             return;
-        }
+        };
         if !Rc::ptr_eq(&lookup.doc, &self.doc()) || lookup.position != self.caret() {
             self.announce("Búsqueda cancelada, el cursor se ha movido");
             return;
         }
-        self.show_locations(lookup.search, &lookup.name, &found, partial);
+        self.show_locations(lookup.search, &lookup.name, &results);
     }
 
     /// Salta si hay un solo resultado. Si hay varios, deja elegir.
-    fn show_locations(&self, search: Search, name: &str, found: &[Location], partial: bool) {
+    fn show_locations(&self, search: Search, name: &str, results: &Results) {
+        let found = results.locations.as_slice();
+        let skipped = match results.skipped {
+            0 => String::new(),
+            count => format!("{} sin revisar", plural(count, "archivo")),
+        };
         let what = match search {
             Search::Definitions => "Definiciones",
             Search::References => "Referencias",
@@ -1757,14 +1831,20 @@ impl App {
             } else {
                 "en los archivos abiertos. Abre una carpeta para buscar en ella"
             };
-            self.announce(&format!("{what} de {name}: ninguna {place}"));
+            let separator = if skipped.is_empty() { "" } else { ". " };
+            self.announce(&format!(
+                "{what} de {name}: ninguna {place}{separator}{skipped}"
+            ));
             return;
         }
         if let [only] = found {
             if search == Search::Definitions {
                 self.jump(only, false);
             } else {
-                self.announce(&format!("No hay más referencias a {name}"));
+                let separator = if skipped.is_empty() { "" } else { ". " };
+                self.announce(&format!(
+                    "No hay más referencias a {name}{separator}{skipped}"
+                ));
             }
             return;
         }
@@ -1784,8 +1864,16 @@ impl App {
                 format!("{file}línea {}: {}", l.line, l.text)
             })
             .collect();
-        let more = if partial { ", lista incompleta" } else { "" };
-        let title = format!("{what} de {name}: {}{more}", found.len());
+        let more = if results.partial {
+            ", lista incompleta"
+        } else {
+            ""
+        };
+        let separator = if skipped.is_empty() { "" } else { ", " };
+        let title = format!(
+            "{what} de {name}: {}{more}{separator}{skipped}",
+            found.len()
+        );
         if let Some(index) = self.pick(&title, "&Resultados:", &labels) {
             self.jump(&found[index], true);
         }
@@ -2145,7 +2233,8 @@ impl App {
 
     /// Coloca la ventana, aún oculta, donde estaba y devuelve cómo mostrarla.
     fn restore_window(&self) -> SHOW_WINDOW_CMD {
-        let saved = read_config(session::path()).and_then(|c| session::window(&config_text(&c)));
+        let saved = read_config(session::path()).ok().flatten();
+        let saved = saved.and_then(|c| session::window(&config_text(&c)));
         let Some(window) = saved else {
             return SW_SHOWDEFAULT;
         };
@@ -2230,15 +2319,17 @@ impl App {
         if !empty || !self.preferences.borrow().remember {
             return;
         }
-        let Some(content) = read_config(session::path()) else {
+        let Ok(Some(content)) = read_config(session::path()) else {
             return;
         };
         let session = session::find(&config_text(&content), folder);
         let mut active = None;
         let mut missing = Vec::new();
         for (index, file) in session.files.iter().enumerate() {
-            let doc = read_file(&file.path)
-                .ok()
+            // Uno enorme bloquearía el arranque sin poder preguntar.
+            let doc = (file_size(&file.path) < LARGE_FILE_BYTES)
+                .then(|| read_file(&file.path).ok())
+                .flatten()
                 .and_then(|(d, info)| self.new_doc(&d.text, d.format, Some(info)));
             let Some(doc) = doc else {
                 let name = file.path.file_name().unwrap_or(file.path.as_os_str());
@@ -2368,16 +2459,18 @@ impl App {
             return;
         };
         let cancelled = Arc::new(AtomicBool::new(false));
-        let (sender, receiver) = channel();
         let stop = cancelled.clone();
         let ignored = self.preferences.borrow().ignored.clone();
-        let walker = std::thread::Builder::new().spawn(move || {
-            let _ = sender.send(files::walk(&root, &ignored, &stop));
-        });
-        if let Err(e) = walker {
-            self.error("No se pudo recorrer la carpeta.", &e.to_string());
-            return;
-        }
+        // El diálogo pregunta por el resultado varias veces por segundo.
+        let walker = background::spawn(|| (), move || files::walk(&root, &ignored, &stop));
+        let receiver = match walker {
+            Ok(receiver) => receiver,
+            Err(e) => {
+                self.error("No se pudo recorrer la carpeta.", &e.to_string());
+                return;
+            }
+        };
+        let failed = Cell::new(false);
         let index: RefCell<Option<(Vec<Found>, bool)>> = RefCell::default();
         let results: RefCell<Vec<usize>> = RefCell::default();
         let speak_at: Cell<Option<Instant>> = Cell::default();
@@ -2419,11 +2512,18 @@ impl App {
                 false
             }
             Event::Tick => {
-                if index.borrow().is_none()
-                    && let Ok(walked) = receiver.try_recv()
-                {
-                    *index.borrow_mut() = Some(walked);
-                    refresh(form);
+                if index.borrow().is_none() && !failed.get() {
+                    match receiver.try_recv() {
+                        Ok(walked) => {
+                            *index.borrow_mut() = Some(walked);
+                            refresh(form);
+                        }
+                        Err(TryRecvError::Empty) => {}
+                        Err(TryRecvError::Disconnected) => {
+                            failed.set(true);
+                            form.say("No se pudo recorrer la carpeta.");
+                        }
+                    }
                 }
                 if speak_at.get().is_some_and(|at| Instant::now() >= at) {
                     speak_at.set(None);
@@ -2434,7 +2534,11 @@ impl App {
             Event::Button(_) => {
                 let (index, results) = (index.borrow(), results.borrow());
                 let Some((files, _)) = index.as_ref() else {
-                    form.say("Todavía se está recorriendo la carpeta.");
+                    form.say(if failed.get() {
+                        "No se pudo recorrer la carpeta."
+                    } else {
+                        "Todavía se está recorriendo la carpeta."
+                    });
                     return false;
                 };
                 let Some(&i) = form.chosen(field::LIST).and_then(|n| results.get(n)) else {
@@ -2490,6 +2594,7 @@ impl App {
         self.cancel_second_step(false);
         // SAFETY: la tabla se destruye después de usarla.
         let used = unsafe { TranslateAcceleratorW(self.hwnd, table, message) } != 0;
+        // SAFETY: tabla creada en `start_second_step` y ya sin uso.
         let _ = unsafe { DestroyAcceleratorTable(table) };
         if !used {
             self.announcer
@@ -2518,16 +2623,26 @@ impl App {
 
     /// Vuelve a leer los archivos de configuración que hayan cambiado.
     fn check_config(&self) {
-        if !self.busy.get() {
-            self.check_preferences();
-            self.check_shortcuts();
+        if self.busy.get() {
+            return;
+        }
+        self.kill_timer(TIMER_CONFIG);
+        let read = self.check_preferences().and(self.check_shortcuts());
+        let blocked = read.is_err();
+        if blocked {
+            self.set_timer(TIMER_CONFIG, CONFIG_RETRY_MS);
+        }
+        // Se avisa una vez, no en cada intento.
+        if self.config_blocked.replace(blocked) != blocked && blocked {
+            self.announce_later("No se pudo leer la configuración. Se volverá a intentar");
         }
     }
 
-    fn check_preferences(&self) {
-        let content = read_config(preferences::path());
+    /// Si el archivo existe pero no se puede leer, no cambia nada.
+    fn check_preferences(&self) -> io::Result<()> {
+        let content = read_config(preferences::path())?;
         if *self.preferences_file.borrow() == content {
-            return;
+            return Ok(());
         }
         let (preferences, problems) = match &content {
             None => (Preferences::default(), Vec::new()),
@@ -2539,6 +2654,7 @@ impl App {
             let label = "Se usan los valores por defecto. &Errores:";
             self.show_list("Errores en las preferencias", label, &problems, &[]);
         }
+        Ok(())
     }
 
     fn use_preferences(&self, preferences: Preferences) {
@@ -2559,12 +2675,16 @@ impl App {
 
     /// Cambia las preferencias, las aplica y las guarda.
     fn change_preferences(&self, change: impl FnOnce(&mut Preferences)) {
+        // El cambio parte de lo que hay en el archivo. Si no se puede leer se
+        // aplica igual, pero más abajo no se escribe.
+        let read = self.check_preferences();
         let mut preferences = self.preferences.borrow().clone();
         change(&mut preferences);
         self.use_preferences(preferences.clone());
         let save = || -> std::result::Result<(), String> {
             let path = preferences::path().ok_or("No se encontró la carpeta de configuración.")?;
-            let current = read_config(Some(path.clone()));
+            read.map_err(|e| describe(&path, &e))?;
+            let current = read_config(Some(path.clone())).map_err(|e| describe(&path, &e))?;
             let json = preferences.to_json(current.as_deref().map(config_text).as_deref())?;
             if let Some(folder) = path.parent() {
                 std::fs::create_dir_all(folder).map_err(|e| describe(folder, &e))?;
@@ -2583,6 +2703,10 @@ impl App {
     }
 
     fn show_preferences(&self) {
+        if let Err(e) = self.check_preferences() {
+            self.error("No se pudieron leer las preferencias.", &e.to_string());
+            return;
+        }
         let now = self.preferences.borrow().clone();
         let mut fonts = editor::fixed_fonts();
         if !fonts.contains(&now.font) {
@@ -2678,6 +2802,9 @@ impl App {
     }
 
     fn zoom(&self, id: u16) {
+        // El tamaño nuevo parte del que hay en el archivo. Si no se puede leer,
+        // `change_preferences` lo explica.
+        let _ = self.check_preferences();
         let now = self.preferences.borrow().font_size;
         let size = match id {
             command::ZOOM_IN => now + 1,
@@ -2732,10 +2859,10 @@ impl App {
     }
 
     /// Vuelve a leer el archivo de atajos si su contenido cambió.
-    fn check_shortcuts(&self) {
-        let content = read_config(shortcuts::path());
+    fn check_shortcuts(&self) -> io::Result<()> {
+        let content = read_config(shortcuts::path())?;
         if *self.shortcuts_file.borrow() == content {
-            return;
+            return Ok(());
         }
         let (shortcuts, problems) = match &content {
             None => (Shortcuts::default(), Vec::new()),
@@ -2748,6 +2875,7 @@ impl App {
             let label = "Se usan los valores por defecto que estén libres. &Errores:";
             self.show_list("Errores en los atajos", label, &problems, &[]);
         }
+        Ok(())
     }
 
     fn use_shortcuts(&self, shortcuts: Shortcuts) -> Result<()> {
@@ -3240,6 +3368,11 @@ impl App {
                     self.kill_timer(TIMER_ANNOUNCE);
                     self.announcer.say(&self.pending_announcement.take());
                 }
+                TIMER_LOOKUP => {
+                    self.kill_timer(TIMER_LOOKUP);
+                    self.receive_lookup();
+                }
+                TIMER_CONFIG => self.check_config(),
                 TIMER_STATUS => {
                     self.kill_timer(TIMER_STATUS);
                     self.refresh_status();
@@ -3249,6 +3382,8 @@ impl App {
             WM_BATCHES => self.receive_batches(),
             WM_LOOKUP => self.receive_lookup(),
             WM_CHECK_CONFIG => self.check_config(),
+            #[cfg(debug_assertions)]
+            WM_TEST_FAILURE => panic!("fallo provocado por una prueba"),
             WM_ACTIVATE => {
                 // Al volver a la ventana, por si se cambiaron los atajos fuera.
                 if wparam.0 as u32 & 0xFFFF != WA_INACTIVE {
@@ -3309,7 +3444,7 @@ impl App {
             // Al apagar el equipo no se pierden cambios sin preguntar.
             WM_QUERYENDSESSION => {
                 return Some(LRESULT(isize::from(
-                    !self.docs.borrow().iter().any(|d| d.modified.get()),
+                    !self.docs.borrow().iter().any(|d| d.differs_from_saved()),
                 )));
             }
             WM_ENDSESSION => {
@@ -3327,8 +3462,88 @@ impl App {
     }
 }
 
+thread_local! {
+    /// La aplicación, solo en el hilo de interfaz y mientras atiende mensajes.
+    static RUNNING: Cell<Option<*const App>> = const { Cell::new(None) };
+}
+
+/// Un fallo interno termina el programa. Antes se guardan copias de lo que
+/// tenga cambios y se explica, para que la ventana no desaparezca en silencio.
+/// Un fallo en otro hilo no llega aquí: el texto sigue disponible.
+fn rescue_on_panic(app: &App) {
+    RUNNING.set(Some(app));
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        if let Some(app) = RUNNING.take() {
+            // SAFETY: `run` retira el puntero antes de soltar la aplicación, y
+            // solo existe en su propio hilo.
+            unsafe { &*app }.rescue();
+            std::process::exit(101);
+        }
+    }));
+}
+
+impl App {
+    fn rescue(&self) {
+        // SAFETY: ventana propia. Deja de atender mensajes: el estado puede
+        // haber quedado a medias.
+        unsafe { SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0) };
+        let folder = recovery::new_folder();
+        let (mut saved, mut lost) = (0, Vec::new());
+        if let Ok(docs) = self.docs.try_borrow() {
+            for (index, doc) in docs.iter().enumerate() {
+                if !doc.differs_from_saved() {
+                    continue;
+                }
+                let name = match doc.file.try_borrow() {
+                    Ok(file) if file.is_some() => doc.name(),
+                    _ => "sin título.txt".into(),
+                };
+                let copied = folder.as_ref().is_some_and(|folder| {
+                    let text = doc.editor.text();
+                    recovery::save(folder, index + 1, &name, &text, doc.format.get()).is_ok()
+                });
+                if copied {
+                    saved += 1;
+                } else {
+                    lost.push(name);
+                }
+            }
+        }
+        let mut detail = match (&folder, saved) {
+            (Some(folder), 1..) => format!(
+                "Tus archivos no se tocaron. Hay una copia de los cambios sin guardar en:\n{}",
+                folder.display()
+            ),
+            _ if lost.is_empty() => "No había cambios sin guardar.".into(),
+            _ => String::new(),
+        };
+        if !lost.is_empty() {
+            detail += &format!("\nNo se pudo copiar: {}", lost.join(", "));
+        }
+        dialogs::error(
+            None,
+            "El editor tuvo un error interno y se va a cerrar.",
+            &detail,
+        );
+    }
+}
+
+/// Tamaño en bytes, o cero si no se puede saber: ya fallará al abrirlo.
+fn file_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map_or(0, |m| m.len())
+}
+
 /// Texto e identidad de un archivo, o qué decir si no se puede abrir.
 fn read_file(path: &Path) -> std::result::Result<(Decoded, FileInfo), (&'static str, String)> {
+    if file_size(path) > MAX_FILE_BYTES {
+        let limit = MAX_FILE_BYTES / (1024 * 1024);
+        return Err((
+            "El archivo es demasiado grande.",
+            format!("{}\nEl máximo es {limit} MB.", path.display()),
+        ));
+    }
     let bytes =
         std::fs::read(path).map_err(|e| ("No se pudo abrir el archivo.", describe(path, &e)))?;
     let decoded = document::decode(&bytes).map_err(|reason| {
@@ -3368,25 +3583,37 @@ fn position_of(text: &[u16], line: usize, column: usize) -> usize {
     text.len()
 }
 
-/// Cambia sesiones.json. Si no se puede escribir no se avisa: no se pierde
-/// trabajo.
+/// Cambia sesiones.json, sin mezclarse con otra ventana. Si no se puede leer
+/// ni escribir se deja como está y no se avisa: no se pierde trabajo.
 fn update_state(change: impl FnOnce(&str) -> String) {
     let Some(path) = session::path() else {
         return;
     };
-    let old = read_config(Some(path.clone())).map_or(String::new(), |c| config_text(&c));
-    let json = change(&old);
-    if json == old {
-        return;
-    }
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = storage::save(&path, json.as_bytes());
+    let _ = storage::with_lock(&path.with_extension("lock"), STATE_WAIT, || {
+        let old = read_config(Some(path.clone()))?;
+        let old = old.map_or(String::new(), |c| config_text(&c));
+        let json = change(&old);
+        if json == old {
+            return Ok(());
+        }
+        storage::save(&path, json.as_bytes())
+    });
 }
 
-fn read_config(path: Option<PathBuf>) -> Option<Vec<u8>> {
-    std::fs::read(path?).ok()
+/// `None` si el archivo no existe. Un error significa que existe y no se pudo
+/// leer: no se debe sustituir ni tratar como vacío.
+fn read_config(path: Option<PathBuf>) -> io::Result<Option<Vec<u8>>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    match std::fs::read(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn config_text(content: &[u8]) -> String {

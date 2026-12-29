@@ -2,6 +2,7 @@
 
 pub mod announce;
 pub mod app;
+pub mod background;
 pub mod dialogs;
 pub mod document;
 pub mod editor;
@@ -10,6 +11,7 @@ pub mod form;
 pub mod highlight;
 pub mod lines;
 pub mod preferences;
+pub mod recovery;
 pub mod search;
 pub mod session;
 pub mod shortcuts;
