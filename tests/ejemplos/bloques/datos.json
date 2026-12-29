@@ -1,0 +1,16 @@
+{
+  "cliente": {
+    "nombre": "Contrae aquí: 3 líneas",
+    "ciudad": "Una llave dentro del texto }"
+  },
+  "pedidos": [
+    {
+      "numero": 1,
+      "nota": "Contrae aquí: 3 líneas"
+    },
+    {
+      "numero": 2,
+      "nota": "Contrae aquí: 3 líneas"
+    }
+  ]
+}

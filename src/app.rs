@@ -82,6 +82,7 @@ pub mod command {
     pub const REFRESH_FOLDER: u16 = 112;
     pub const QUICK_OPEN: u16 = 113;
     pub const PREFERENCES: u16 = 114;
+    pub const SAVE_ALL: u16 = 115;
     pub const UNDO: u16 = 201;
     pub const REDO: u16 = 202;
     pub const CUT: u16 = 203;
@@ -797,6 +798,7 @@ impl App {
             command::SAVE_AS => {
                 self.save_as();
             }
+            command::SAVE_ALL => self.save_all(),
             command::EXIT => {
                 // SAFETY: ventana propia.
                 let _ = unsafe { PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };

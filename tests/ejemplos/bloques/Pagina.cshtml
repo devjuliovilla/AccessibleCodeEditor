@@ -1,0 +1,19 @@
+@model Tienda.Pedido
+
+@if (Model.Activo)
+{ // Contrae aquí: 5 líneas
+    <p>Pedido activo</p>
+    var llave = "}";
+    <p>@llave</p>
+}
+
+<table> @* Contrae aquí: 9 líneas *@
+    <tbody>
+        @foreach (var linea in Model.Lineas) { // Contrae aquí: 5 líneas
+            <tr> @* Contrae aquí: 3 líneas *@
+                <td>@linea.Nombre</td>
+                <td>@linea.Precio</td>
+            </tr>
+        }
+    </tbody>
+</table>

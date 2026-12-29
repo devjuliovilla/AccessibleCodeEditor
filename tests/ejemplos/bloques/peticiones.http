@@ -1,0 +1,10 @@
+### Contrae aquí: 6 líneas
+POST https://ejemplo.test/pedidos
+Content-Type: application/json
+
+{
+  "nota": "Contrae aquí: 2 líneas"
+}
+
+### Contrae aquí: 1 línea
+GET https://ejemplo.test/pedidos

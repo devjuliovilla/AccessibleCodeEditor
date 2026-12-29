@@ -10,6 +10,7 @@ use std::sync::atomic::AtomicBool;
 
 use tree_sitter::{Node, Parser, Tree};
 
+use crate::blocks::{Block, Kind, is_space};
 use crate::document::CR;
 
 use project::{Declared, Project};
@@ -389,71 +390,92 @@ impl Source {
         }
     }
 
-    /// Líneas que se contraen con el cursor en una posición: las del bloque más
-    /// cercano entre llaves, sin la cabecera.
-    pub fn block_lines(&self, position: usize) -> Option<Range<usize>> {
-        let caret = self.line(position);
-        let line_start = |line: usize| match line {
-            0 | 1 => 0,
-            _ => self.breaks.get(line - 2).map_or(self.text.len(), |b| b + 1),
-        };
-        let is_blank = |range: Range<usize>| {
-            let mut units = self.text[range].iter();
-            units.all(|&u| char::from_u32(u.into()).is_some_and(char::is_whitespace))
-        };
-        let mut best: Option<((bool, usize), Range<usize>)> = None;
-        visit(&self.tree, |open, ancestors| {
-            let Some(block) = ancestors.last().filter(|_| open.kind() == "{") else {
+    /// Bloques entre llaves o corchetes, etiquetas de JSX, comentarios largos y
+    /// regiones.
+    pub(crate) fn blocks(&self) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        visit(&self.tree, |node, ancestors| {
+            let tag = |open: usize, close: Range<usize>| Block {
+                owner: open,
+                open,
+                close,
+                kind: Kind::Tag,
+            };
+            match node.kind() {
+                "comment" => {
+                    let range = span(node);
+                    if self.text[range.start..].starts_with(&[0x2F, 0x2A]) {
+                        blocks.push(tag(range.start, range.end.saturating_sub(2)..range.end));
+                    }
+                    return;
+                }
+                "jsx_element" => {
+                    let close = node.child_by_field_name("close_tag");
+                    if let Some(close) = close {
+                        blocks.push(tag(span(node).start, span(close)));
+                    }
+                    return;
+                }
+                "jsx_self_closing_element" => {
+                    let range = span(node);
+                    blocks.push(tag(range.start, range.end.saturating_sub(2)..range.end));
+                    return;
+                }
+                "{" | "[" => {}
+                _ => return,
+            }
+            let Some(block) = ancestors.last() else {
                 return;
             };
-            let count = block.child_count();
-            let close = (0..count).rev().find_map(|i| {
+            let wanted = if node.kind() == "{" { "}" } else { "]" };
+            let close = (0..block.child_count()).rev().find_map(|i| {
                 let child = block.child(i)?;
-                (child.kind() == "}" && !child.is_missing()).then_some(child)
+                (child.kind() == wanted && !child.is_missing()).then_some(child)
             });
             let Some(close) = close else { return };
-            let (open, close) = (span(open).start, span(close));
-            let (first, last) = (self.line(open), self.line(close.start));
-            if first == last {
-                return;
-            }
-            // Con la llave en su propia línea, la cabecera es la de encima.
-            let is_alone = first > 1
-                && is_blank(line_start(first)..open)
-                && !is_blank(line_start(first - 1)..line_start(first));
-            let start = line_start(if is_alone { first } else { first + 1 });
-            // `} else {` y similares se quedan a la vista.
-            let next = line_start(last + 1);
-            let closing = b";,)] \t\n".map(u16::from);
-            let is_closed = self.text[close.end..next]
-                .iter()
-                .all(|u| closing.contains(u));
-            let end = if is_closed { next } else { line_start(last) };
-            if start >= end {
-                return;
-            }
+            let open = span(node).start;
             // La declaración puede empezar varias líneas antes de la llave.
             let owner = ancestors.iter().rev().nth(1).filter(|o| {
                 o.parent().is_some()
                     && o.child(0)
-                        .is_none_or(|c| c.id() != block.id() && c.kind() != "{")
+                        .is_none_or(|c| c.id() != block.id() && !matches!(c.kind(), "{" | "["))
             });
-            let owner = owner.map_or(first, |o| self.line(span(*o).start));
-            let header = self.line(start) - 1;
-            // En una cabecera, el bloque más grande que empieza en ella; si no,
-            // el más pequeño que contiene el cursor.
-            let rank = if (header..=first).contains(&caret) {
-                (false, usize::MAX - (last - first))
-            } else if (owner.min(header)..=last).contains(&caret) {
-                (true, last - owner.min(header))
-            } else {
-                return;
-            };
-            if best.as_ref().is_none_or(|b| rank < b.0) {
-                best = Some((rank, start..end));
-            }
+            blocks.push(Block {
+                owner: owner.map_or(open, |o| span(*o).start),
+                open,
+                close: span(close),
+                kind: Kind::Pair,
+            });
         });
-        best.map(|b| b.1)
+        self.regions(&mut blocks);
+        // Con el código a medio escribir, un cierre puede quedar antes.
+        blocks.retain(|b| b.open < b.close.start);
+        blocks
+    }
+
+    /// `#region` de C# y `//#region` de TypeScript.
+    fn regions(&self, blocks: &mut Vec<Block>) {
+        let mut open = Vec::new();
+        let mut start = 0;
+        for line in self.text.split(|&u| u == LF) {
+            let text = String::from_utf16_lossy(line);
+            let indent = text.encode_utf16().take_while(|&u| is_space(u)).count();
+            let mark = text.trim();
+            let mark = mark.strip_prefix("//").map_or(mark, str::trim_start);
+            if mark.starts_with("#region") {
+                open.push(start + indent);
+            } else if mark.starts_with("#endregion")
+                && let Some(open) = open.pop()
+            {
+                blocks.push(Block {
+                    owner: open,
+                    open,
+                    close: start + indent..start + line.len(),
+                    kind: Kind::Tag,
+                });
+            }
+            start += line.len() + 1;
+        }
     }
 
     /// Desde un delimitador, su pareja. Desde otro sitio, el final del bloque
@@ -1150,7 +1172,15 @@ mod tests {
     fn folded(language: Language, text: &str) -> Option<String> {
         let at = text.find('|').unwrap();
         let text = text.replace('|', "");
-        let lines = source(language, &text).block_lines(at)?;
+        let lines = crate::blocks::Blocks::of(
+            if language == Language::CSharp {
+                "a.cs"
+            } else {
+                "a.ts"
+            },
+            &units(&text),
+        )?
+        .lines(at)?;
         Some(text[lines].to_owned())
     }
 

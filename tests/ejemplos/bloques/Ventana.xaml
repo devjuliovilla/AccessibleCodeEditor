@@ -1,0 +1,11 @@
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation">
+    <Grid> <!-- Contrae aquí: 8 líneas -->
+        <StackPanel> <!-- Contrae aquí: 3 líneas -->
+            <TextBlock Text="Nombre" />
+            <TextBox />
+        </StackPanel>
+        <Button
+            Content="Contrae aquí: 2 líneas"
+            IsDefault="True" />
+    </Grid>
+</Window>

@@ -1,0 +1,9 @@
+[paquete] # Contrae aquí: 5 líneas
+nombre = "ejemplo"
+autores = [ # Contrae aquí: 3 líneas
+  "Marta",
+  "Diego",
+]
+
+[letra] # Contrae aquí: 1 línea
+tamano = 14

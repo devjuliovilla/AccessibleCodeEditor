@@ -22,7 +22,9 @@ Ctrl+O abre un archivo en otra pestaña. Si ya estaba abierto, va a ella.
 
 Ctrl+S guarda.
 
-Ctrl+Mayús+S guarda con otro nombre.
+Ctrl+Mayús+S guarda todos los documentos con cambios. Si alguno necesita una respuesta, lo muestra y pregunta.
+
+Alt+Mayús+S guarda con otro nombre.
 
 Ctrl+W o Ctrl+F4 cierran el documento.
 
@@ -97,6 +99,8 @@ Ctrl+Mayús+O muestra las clases, métodos y demás símbolos del archivo. Alt+A
 Ctrl+Mayús+punto dice en qué clase y método estás. Ctrl+Mayús+B salta al final o al principio del bloque.
 
 Ctrl+M Ctrl+M contrae el bloque donde está el cursor, o lo expande si ya está contraído. La cabecera queda a la vista y las flechas saltan lo contraído. Al llegar a la cabecera se oye cuántas líneas hay contraídas. El texto no cambia: se guarda y se copia completo. Buscar o saltar a algo contraído lo expande, y también borrar algo que lo toque.
+
+Contraer e ir al final o al principio del bloque funcionan también fuera de C# y TypeScript: entre llaves o corchetes (CSS, SCSS, JSON, Rust, Go, Java, PHP, PowerShell, Bicep y otros), entre etiquetas (HTML, XML, XAML, Razor, TSX y JSX), por sangría (Python y YAML), por BEGIN y END o paréntesis (SQL), por if, do y case (Bash) y por títulos o secciones (Markdown, INI, TOML y .http). También se contraen los comentarios largos y las regiones de C# y TypeScript.
 
 El editor deduce el tipo de lo que hay antes del punto. Con una interfaz inyectada, F12 va a la interfaz. Las referencias incluyen sus implementaciones y dejan fuera los métodos de otras clases que se llaman igual.
 

@@ -1084,6 +1084,61 @@ fn leaving_with_several_changed_documents() {
 }
 
 #[test]
+fn saving_every_document() {
+    let a = TempFile::new("todo1.cs", b"a");
+    let b = TempFile::new("todo2.cs", b"b");
+    let mixed = TempFile::new("todo3.txt", b"1\r\n2\n");
+    let app = App::start_many(&[&a, &b, &mixed]);
+    let change = |file: &str| {
+        app.type_text("x");
+        app.wait_title(&format!("*{file}, modificado"));
+    };
+    change("todo3.txt");
+    app.command(command::NEXT_TAB);
+    app.wait_title("todo1.cs");
+    change("todo1.cs");
+    app.command(command::NEXT_TAB);
+    app.wait_title("todo2.cs");
+    change("todo2.cs");
+    app.command(command::SAVE_ALL);
+    // Solo se muestra el que necesita una respuesta; al cancelar no se toca.
+    app.dialog();
+    app.wait_title("*todo3.txt, modificado");
+    app.answer(CANCEL);
+    app.wait_title("todo2.cs");
+    assert_eq!((a.bytes(), b.bytes()), (b"xa".to_vec(), b"xb".to_vec()));
+    assert_eq!(mixed.bytes(), b"1\r\n2\n");
+    let names = ["todo1.cs", "todo2.cs", "todo3.txt, modificado"];
+    assert_eq!(app.tab_names(), names);
+    app.command(command::SAVE_ALL);
+    app.answer(FIRST);
+    app.wait_title("todo2.cs");
+    assert_eq!(mixed.bytes(), b"x1\r\n2\r\n");
+}
+
+#[test]
+fn blocks_fold_in_other_languages() {
+    let page = TempFile::new(
+        "pagina.html",
+        b"<main>\r\n<p>\r\nuno\r\n</p>\r\n</main>\r\n",
+    );
+    let app = App::start(Some(&page.0));
+    app.select(8, 8);
+    app.command(command::BLOCK);
+    app.wait_for("final de la etiqueta", || {
+        (app.selected() == (15, 15)).then_some(())
+    });
+    app.command(command::BLOCK);
+    app.wait_for("principio de la etiqueta", || {
+        (app.selected() == (7, 7)).then_some(())
+    });
+    app.command(command::FOLD);
+    app.key(app.editor(), VK_DOWN);
+    // Bajo la cabecera se salta hasta el final de `main`.
+    app.wait_for("salto", || (app.selected() == (20, 20)).then_some(()));
+}
+
+#[test]
 fn a_change_in_a_hidden_tab_is_not_lost_on_exit() {
     let a = TempFile::new("oculta1.cs", b"a");
     let b = TempFile::new("oculta2.cs", b"b");
