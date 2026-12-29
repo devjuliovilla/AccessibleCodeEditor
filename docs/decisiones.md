@@ -203,3 +203,17 @@ Solo se recupera al abrir una carpeta sin otros archivos abiertos. Los que falta
 ## Arranque en frío
 
 Medido el 28 de diciembre de 2026 tras reiniciar el equipo: 314 ms la primera vez y unos 100 ms las siguientes. Se midió 93 minutos después del encendido, sin poder confirmar que nada hubiera leído antes el programa.
+
+La persona propietaria confirmó que no había abierto el programa desde el reinicio, así que los 314 ms valen como arranque en frío.
+
+## Ventana
+
+Al salir se guardan el tamaño, la posición y si estaba maximizada, en sesiones.json. Si se cierra minimizada, se recuerda cómo estaba antes de minimizar.
+
+## Revisión con las reglas de Accessibility Insights
+
+El 28 de diciembre de 2026 se revisaron con AxeWindowsCLI 2.4.2, que usa el mismo motor, la ventana principal con una carpeta abierta y los diálogos de preferencias, buscar, reemplazar, ir a línea, abrir por nombre, lenguaje y atajos. No hubo errores. Como control, en cada diálogo se quitó el nombre a un botón y el analizador lo detectó.
+
+Las reglas automáticas no sustituyen la prueba con NVDA. No se revisaron los menús desplegados ni los diálogos de Windows para abrir y guardar. Tampoco se ha probado con ampliación de pantalla al 150 y 200 por ciento ni con línea braille.
+
+La revisión se repite con la prueba check_accessibility_rules, que explica en su comentario cómo ejecutarse.

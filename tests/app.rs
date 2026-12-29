@@ -21,8 +21,9 @@ use windows::Win32::System::StationsAndDesktops::{
     CreateDesktopW, DESKTOP_CONTROL_FLAGS, EnumDesktopWindows, HDESK, SetThreadDesktop,
 };
 use windows::Win32::System::Threading::{
-    AttachThreadInput, CreateProcessW, GetCurrentThreadId, PROCESS_CREATION_FLAGS,
-    PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess, WaitForSingleObject,
+    AttachThreadInput, CreateProcessW, GetCurrentThreadId, GetExitCodeProcess,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE;
@@ -215,6 +216,46 @@ impl App {
             window: Cell::default(),
             config: None,
         }
+    }
+
+    /// Ejecuta un programa en el escritorio de la prueba. Devuelve su código.
+    fn run_beside(&self, exe: &str, arguments: &str) -> u32 {
+        let name = format!(
+            "ace-{}-{:?}\0",
+            std::process::id(),
+            std::thread::current().id()
+        )
+        .replace(['(', ')'], "");
+        let mut desktop: Vec<u16> = name.encode_utf16().collect();
+        let line = format!("\"{exe}\" {arguments}\0");
+        let mut line: Vec<u16> = line.encode_utf16().collect();
+        let startup = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut process = PROCESS_INFORMATION::default();
+        let mut code = 0;
+        unsafe {
+            CreateProcessW(
+                None,
+                Some(PWSTR(line.as_mut_ptr())),
+                None,
+                None,
+                false,
+                PROCESS_CREATION_FLAGS(0),
+                None,
+                None,
+                &startup,
+                &mut process,
+            )
+            .unwrap();
+            WaitForSingleObject(process.hProcess, 60_000);
+            GetExitCodeProcess(process.hProcess, &mut code).unwrap();
+            let _ = CloseHandle(process.hThread);
+            let _ = CloseHandle(process.hProcess);
+        }
+        code
     }
 
     fn start(path: Option<&Path>) -> Self {
@@ -1730,6 +1771,68 @@ fn measure_dialog_memory() {
         app.wait_for("cierre", || app.find("#32770").is_none().then_some(()));
         show(&format!("tras abrir el diálogo {round} veces"));
     }
+}
+
+/// Revisa cada ventana con las reglas de Accessibility Insights:
+/// `AXE_CLI=ruta\\AxeWindowsCLI.exe AXE_OUT=carpeta cargo test --test app
+/// check_accessibility_rules -- --ignored --nocapture`
+#[test]
+#[ignore = "necesita AxeWindowsCLI"]
+fn check_accessibility_rules() {
+    let tool = std::env::var("AXE_CLI").expect("AXE_CLI");
+    let output = std::env::var("AXE_OUT").expect("AXE_OUT");
+    let folder = TempFolder::new("axe", &["a.cs", "b\\c.txt"]);
+    let config = folder.0.join("config");
+    let app = App::launch_with(&[&folder.0, &folder.0.join("a.cs")], &config);
+    app.wait_window();
+    let mut failed = Vec::new();
+    for (name, id) in [
+        ("principal", None),
+        ("preferencias", Some(command::PREFERENCES)),
+        ("buscar", Some(command::FIND)),
+        ("reemplazar", Some(command::REPLACE)),
+        ("linea", Some(command::GO_TO_LINE)),
+        ("abrir-por-nombre", Some(command::QUICK_OPEN)),
+        ("lenguaje", Some(command::LANGUAGE)),
+        ("atajos", Some(command::SHORTCUTS)),
+    ] {
+        if let Some(id) = id {
+            app.command(id);
+            app.dialog();
+        }
+        let window = id.map_or(app.window.get(), |_| app.dialog());
+        let scan = || {
+            let arguments = format!(
+                "--processid {} --scanid {name} \
+                 --outputdirectory \"{output}\"",
+                app.process.dwProcessId
+            );
+            app.run_beside(&tool, &arguments)
+        };
+        let code = scan();
+        println!("{name}: código {code}");
+        if code != 0 {
+            failed.push(name);
+        }
+        // Control: un botón sin nombre debe detectarse en ese mismo diálogo.
+        if id.is_some() {
+            let button = unsafe { GetDlgItem(Some(window), CANCEL as i32) }.unwrap();
+            unsafe {
+                SendMessageW(
+                    button,
+                    WM_SETTEXT,
+                    None,
+                    Some(LPARAM(w!("").as_ptr() as isize)),
+                )
+            };
+            assert_ne!(scan(), 0, "{name}: el analizador no ve el diálogo");
+        }
+        if id.is_some() {
+            app.press(CANCEL as u16);
+            app.wait_no_dialog();
+        }
+    }
+    assert!(failed.is_empty(), "revisar en {output}: {failed:?}");
 }
 
 /// `cargo test --release --test app measure_folder -- --ignored --nocapture`
