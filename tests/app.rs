@@ -2318,3 +2318,93 @@ fn measure_folder() {
     app.wait_no_dialog();
     show("tras abrir por nombre");
 }
+
+/// Memoria con un proyecto grande: `NAV_DIR` es su carpeta. Solo lee.
+#[test]
+#[ignore = "medición"]
+fn measure_heavy_use() {
+    let Some(root) = std::env::var_os("NAV_DIR").map(PathBuf::from) else {
+        return;
+    };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let ignored = accessible_code_editor::preferences::Preferences::default().ignored;
+    let (files, _) = accessible_code_editor::files::walk(&root, &ignored, &never);
+    let mut code: Vec<(u64, PathBuf)> = files
+        .iter()
+        .map(|f| f.path.clone())
+        .filter(|p| p.extension().is_some_and(|e| e == "cs" || e == "ts"))
+        .filter_map(|p| Some((fs::metadata(&p).ok()?.len(), p)))
+        .filter(|f| f.0 < 200_000)
+        .collect();
+    code.sort();
+    let largest: Vec<PathBuf> = code.into_iter().rev().take(10).map(|f| f.1).collect();
+    let mut paths = vec![root.as_path()];
+    paths.extend(largest.iter().map(PathBuf::as_path));
+    let app = App::launch_alone(&paths);
+    app.wait_window();
+    let show = |moment: &str| {
+        let m = app.memory();
+        let mib = |bytes: usize| bytes as f64 / 1_048_576.0;
+        println!(
+            "{moment}: working set {:.1} MiB, privada {:.1} MiB, pico de working set {:.1} MiB",
+            mib(m.WorkingSetSize),
+            mib(m.PrivateUsage),
+            mib(m.PeakWorkingSetSize)
+        );
+    };
+    std::thread::sleep(Duration::from_secs(4));
+    app.enable_color();
+    println!("{} archivos en la carpeta", files.len());
+    show("diez archivos abiertos");
+    for _ in 0..10 {
+        app.command(command::NEXT_TAB);
+        std::thread::sleep(Duration::from_millis(1200));
+    }
+    show("tras recorrerlos todos");
+    for id in [
+        command::DEFINITION,
+        command::REFERENCES,
+        command::IMPLEMENTATION,
+    ] {
+        for step in 1..=3 {
+            // Una llamada a un método: el nombre que sigue a un punto.
+            let text = app.text().unwrap();
+            let calls: Vec<usize> = text.match_indices('.').map(|m| m.0).collect();
+            if let Some(&at) = calls.get(calls.len() * step / 4) {
+                let at = text[..=at].encode_utf16().count() as i32;
+                app.select(at, at);
+                app.command(id);
+            }
+            std::thread::sleep(Duration::from_millis(2500));
+            if app.find("#32770").is_some() {
+                app.press(CANCEL as u16);
+                app.wait_no_dialog();
+            }
+        }
+    }
+    show("tras nueve búsquedas de código");
+    for _ in 0..4 {
+        app.command(command::FOLD);
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    show("tras contraer y expandir");
+    // Si se repite lo mismo, no debe seguir creciendo.
+    for round in 1..=3 {
+        for _ in 0..10 {
+            app.command(command::NEXT_TAB);
+            std::thread::sleep(Duration::from_millis(700));
+        }
+        let text = app.text().unwrap();
+        let dot = text.rfind('.').unwrap_or(0);
+        let at = text[..dot].encode_utf16().count() as i32 + 1;
+        app.select(at, at);
+        app.command(command::REFERENCES);
+        std::thread::sleep(Duration::from_millis(3000));
+        if app.find("#32770").is_some() {
+            app.press(CANCEL as u16);
+            app.wait_no_dialog();
+        }
+        show(&format!("repetición {round}"));
+    }
+}

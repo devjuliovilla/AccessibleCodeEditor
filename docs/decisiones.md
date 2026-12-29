@@ -277,3 +277,15 @@ Después de deshacer, rehacer o pegar se repasa la altura de todas las líneas, 
 Contraer un bloque tarda unos milisegundos, además del análisis del archivo: unos 20 ms por cada 10 000 letras en la versión de pruebas.
 
 Límites conocidos: la lectura continua y el cursor de revisión de NVDA sí pasan por las líneas contraídas, porque el control las sigue teniendo. Los bloques contraídos no se recuerdan al cerrar el archivo. Solo funciona en los lenguajes con navegación de código.
+
+## Memoria con proyectos grandes
+
+Medido el 29 de diciembre de 2026, con color y diez archivos abiertos de proyectos reales, después de recorrerlos y hacer nueve búsquedas de código. La prueba es measure_heavy_use.
+
+Con C#, 2960 archivos en la carpeta: 62 MiB de working set y 44 privados, con un pico de 98.
+
+Con TypeScript, 877 archivos: 135 MiB de working set y 119 privados, con un pico de 145. Con otro de 65 archivos: 166 MiB y 151 privados, con un pico de 223.
+
+Al repetir el uso tres veces, los dos de TypeScript se mantienen estables. La ventana vacía sigue en 2,6 MiB privados.
+
+Pendiente: el color de TypeScript usa bastante más memoria que el de C#. No se ha buscado la causa.
