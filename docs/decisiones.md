@@ -217,3 +217,13 @@ El 28 de diciembre de 2026 se revisaron con AxeWindowsCLI 2.4.2, que usa el mism
 Las reglas automáticas no sustituyen la prueba con NVDA. No se revisaron los menús desplegados ni los diálogos de Windows para abrir y guardar. Tampoco se ha probado con ampliación de pantalla al 150 y 200 por ciento ni con línea braille.
 
 La revisión se repite con la prueba check_accessibility_rules, que explica en su comentario cómo ejecutarse.
+
+## Navegación de código
+
+Usa tree-sitter, sin servidores de lenguaje, como pide la especificación. Dentro del archivo respeta el alcance de variables y parámetros. Para lo demás busca por nombre en la carpeta, en cuatro hilos, cada vez que se pide. No guarda un índice: así no gasta memoria ni queda anticuado. Solo analiza los archivos que contienen el nombre y omite los de más de 2 MiB.
+
+Necesita compilar gramáticas en C. JavaScript y JSX usan la gramática de TSX, que los incluye. Para añadir un lenguaje hay que dar su gramática y una función que reconozca sus símbolos en src/symbols.rs.
+
+Medido el 28 de diciembre de 2026 con tres proyectos reales de 456 a 737 archivos: la búsqueda tarda entre 13 y 40 ms de mediana y menos de medio segundo en el peor caso. Entre el 60 y el 70 por ciento de los nombres probados tenía una definición única. Casi todos los demás sin definición eran de bibliotecas.
+
+El ejecutable pasó de 4,1 a 12,7 MB por las gramáticas. El arranque y la memoria en vacío no cambiaron.

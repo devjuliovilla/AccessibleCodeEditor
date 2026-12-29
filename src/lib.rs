@@ -14,5 +14,6 @@ pub mod search;
 pub mod session;
 pub mod shortcuts;
 pub mod storage;
+pub mod symbols;
 pub mod tabs;
 pub mod tree;

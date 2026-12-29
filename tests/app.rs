@@ -29,8 +29,8 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::EM_GETFIRSTVISIBLELINE;
 use windows::Win32::UI::Controls::RichEdit::{ITextDocument, tomAutoColor, tomLine};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_K, VK_MENU,
-    VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
+    SetKeyboardState, VIRTUAL_KEY, VK_ADD, VK_CONTROL, VK_D, VK_DOWN, VK_F, VK_F6, VK_F12, VK_K,
+    VK_MENU, VK_NUMPAD0, VK_O, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, BSTR, HSTRING, Interface, PWSTR, Ref, implement, w};
@@ -1623,6 +1623,141 @@ fn a_folder_remembers_its_open_files() {
     fs::write(&preferences, r#"{ "recordarArchivos": false }"#).unwrap();
     let app = launch(&[&project]);
     app.wait_title(&title("Sin título"));
+}
+
+#[test]
+fn code_navigation_between_files() {
+    let folder = TempFolder::new("navegar", &["x.txt"]);
+    let write = |name: &str, text: &str| fs::write(folder.0.join(name), text).unwrap();
+    write(
+        "a.cs",
+        "class A {\n  void Uno() { Dos(); }\n  void Dos() { new Cliente(); }\n}\n",
+    );
+    write("b.cs", "namespace N;\nclass Cliente { }\n");
+    write("c.cs", "class C { Cliente x; Nada y; void Dos() { } }\n");
+    let app = App::launch_with(
+        &[&folder.0, &folder.0.join("a.cs")],
+        &folder.0.join("config"),
+    );
+    app.wait_window();
+    app.wait_title(&folder.title("a.cs"));
+    let text = fs::read_to_string(folder.0.join("a.cs")).unwrap();
+    let at = |part: &str| text.find(part).unwrap() as i32;
+    let wait_caret = |position: i32| {
+        app.wait_for(
+            &format!("cursor en {position}, está en {:?}", app.selected()),
+            || (app.selected() == (position, position)).then_some(()),
+        );
+    };
+    let go = |position: i32| app.select(position, position);
+
+    // F12 en el mismo archivo y vuelta con Alt+Izquierda.
+    go(at("Dos();"));
+    app.key(app.editor(), VK_F12);
+    wait_caret(at("Dos() {"));
+    app.command(command::BACK);
+    wait_caret(at("Dos();"));
+    app.command(command::FORWARD);
+    wait_caret(at("Dos() {"));
+
+    // A otro archivo, que se abre en su pestaña, y vuelta.
+    go(at("Cliente()"));
+    app.command(command::DEFINITION);
+    app.wait_title(&folder.title("b.cs"));
+    wait_caret("namespace N;\nclass ".len() as i32);
+    app.wait_focus(app.editor());
+    app.command(command::BACK);
+    app.wait_title(&folder.title("a.cs"));
+    wait_caret(at("Cliente()"));
+
+    // Las referencias se eligen en una lista.
+    app.command(command::REFERENCES);
+    app.dialog();
+    let items = app.wait_for("referencias", || {
+        let items = app.list_items();
+        (items.len() == 3).then_some(items)
+    });
+    assert_eq!(items[0], "a.cs, línea 3: void Dos() { new Cliente(); }");
+    assert_eq!(
+        items[2],
+        "c.cs, línea 1: class C { Cliente x; Nada y; void Dos() { } }"
+    );
+    app.press(CANCEL as u16);
+    app.wait_no_dialog();
+    wait_caret(at("Cliente()"));
+
+    // Símbolos: empieza en el actual, se filtra y se salta.
+    app.command(command::SYMBOLS);
+    app.dialog();
+    let wait_list = |expected: &[&str]| {
+        app.wait_for("símbolos", || (app.list_items() == expected).then_some(()));
+    };
+    wait_list(&[
+        "A, clase, línea 1",
+        "Uno, método de A, línea 2",
+        "Dos, método de A, línea 3",
+    ]);
+    let list = unsafe { GetDlgItem(Some(app.dialog()), field::LIST.into()) }.unwrap();
+    app.wait_for("símbolo actual", || {
+        let position = unsafe { SendMessageW(list, LB_GETCURSEL, None, None) }.0;
+        (position == 2).then_some(())
+    });
+    app.fill(field::FILTER, "uno");
+    wait_list(&["Uno, método de A, línea 2"]);
+    app.press(field::OPEN);
+    app.wait_no_dialog();
+    wait_caret(at("Uno"));
+
+    app.command(command::NEXT_SYMBOL);
+    wait_caret(at("Dos() {"));
+    app.command(command::PREVIOUS_SYMBOL);
+    app.command(command::PREVIOUS_SYMBOL);
+    wait_caret(at("A {"));
+    app.command(command::BLOCK);
+    wait_caret(text.rfind('}').unwrap() as i32);
+    app.command(command::BLOCK);
+    wait_caret(at("{"));
+    app.wait_title(&folder.title("a.cs"));
+}
+
+#[test]
+fn code_navigation_is_spoken() {
+    let folder = TempFolder::new("oir", &["x.txt"]);
+    fs::write(
+        folder.0.join("a.cs"),
+        "class A { void Uno() { Nada(); } }\n",
+    )
+    .unwrap();
+    let app = App::launch_with(
+        &[&folder.0, &folder.0.join("a.cs")],
+        &folder.0.join("config"),
+    );
+    app.wait_window();
+    let automation: IUIAutomation = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap()
+    };
+    let heard = listen(&automation, app.window.get());
+    let expect = |id: u16, expected: &str| {
+        app.command(id);
+        let text = heard.recv_timeout(WAIT).unwrap();
+        assert!(text.starts_with(expected), "{text}");
+    };
+    app.select(24, 24);
+    expect(
+        command::DEFINITION,
+        "Definiciones de Nada: ninguna en la carpeta",
+    );
+    expect(command::REFERENCES, "No hay más referencias a Nada");
+    expect(command::CONTEXT, "método Uno, clase A");
+    expect(command::BACK, "No hay una posición anterior");
+    expect(command::BLOCK, "Final, línea 1");
+    expect(command::PREVIOUS_SYMBOL, "método Uno, línea 1");
+    app.select(8, 8);
+    expect(command::DEFINITION, "No hay ningún nombre");
+    app.command(command::NEW);
+    let _ = heard.recv_timeout(WAIT);
+    expect(command::SYMBOLS, "La navegación de código funciona en");
 }
 
 #[test]
